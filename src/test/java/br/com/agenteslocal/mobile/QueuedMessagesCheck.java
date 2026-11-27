@@ -71,6 +71,20 @@ public final class QueuedMessagesCheck {
             throw new AssertionError("Lista compartilhada da fila está incorreta");
         if (repository.load().projects.getFirst().tasks.size() != 2)
             throw new AssertionError("Alterações não foram persistidas");
+        ChatThread directA = new ChatThread(); directA.codexChat = true;
+        ChatThread directB = new ChatThread(); directB.codexChat = true;
+        Task codexA = new Task(); codexA.chatId = directA.id; codexA.agentId = ChatThread.CODEX_ID;
+        Task codexB = new Task(); codexB.chatId = directB.id; codexB.agentId = ChatThread.CODEX_ID;
+        project.tasks.addAll(List.of(codexA, codexB));
+        if (QueuedMessages.sameQueue(codexA, codexB) || QueuedMessages.move(project, codexB, "up"))
+            throw new AssertionError("Filas de chats Codex diferentes foram misturadas");
+        JsonObject newChat = new JsonObject();
+        newChat.addProperty("name", "Codex direto");
+        newChat.addProperty("codexChat", true);
+        String created = new String(api.handle(new MobileBridgeServer.Request("POST",
+                "/api/projects/" + project.id + "/chats", newChat)).content());
+        if (!created.contains("\"codexChat\":true") || !created.contains("Codex direto"))
+            throw new AssertionError("A API não criou o chat Codex independente");
         System.out.println("Prioridade, edição, exclusão e API compartilhada: OK");
     }
 

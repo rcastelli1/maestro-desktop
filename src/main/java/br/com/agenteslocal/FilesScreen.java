@@ -1,0 +1,868 @@
+package br.com.agenteslocal;
+
+import br.com.agenteslocal.files.FileEditorPane;
+import br.com.agenteslocal.files.CodeHighlighting;
+import br.com.agenteslocal.files.FileKindIcon;
+import br.com.agenteslocal.files.ProjectFileEditor;
+import br.com.agenteslocal.git.GitService;
+import br.com.agenteslocal.git.GitFolderSelection;
+import br.com.agenteslocal.git.DiffParser;
+import br.com.agenteslocal.model.WorkspaceData.Project;
+import br.com.agenteslocal.window.UiIcons;
+import javafx.collections.FXCollections;
+import javafx.geometry.Pos;
+import javafx.scene.Node;
+import javafx.scene.control.Button;
+import javafx.scene.control.Label;
+import javafx.scene.control.ListCell;
+import javafx.scene.control.ListView;
+import javafx.scene.control.OverrunStyle;
+import javafx.scene.control.ScrollPane;
+import javafx.scene.control.TextArea;
+import javafx.scene.control.TextField;
+import javafx.scene.control.TreeCell;
+import javafx.scene.control.TreeItem;
+import javafx.scene.control.TreeView;
+import javafx.scene.control.Tooltip;
+import javafx.scene.control.TitledPane;
+import javafx.scene.control.CheckBox;
+import javafx.scene.layout.BorderPane;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.Priority;
+import javafx.scene.layout.VBox;
+import javafx.scene.paint.Color;
+import javafx.scene.shape.Circle;
+import javafx.scene.shape.Rectangle;
+import javafx.scene.text.Text;
+import br.com.agenteslocal.terminal.TerminalSession;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.nio.file.FileVisitResult;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.concurrent.atomic.AtomicReference;
+
+/** Project file explorer and Git changes interface. */
+abstract class FilesScreen extends TerminalsScreen {
+    private final ProjectFileEditor projectFileEditor = new ProjectFileEditor();
+    private final Map<String, ProjectFileEditor.Document> fileDocuments = new HashMap<>();
+    private String fileViewMode = "Código";
+    private FileEditorPane activeEditor;
+    private HBox fileTabs;
+    private final Map<String, GitService.Change> fileGitChanges = new HashMap<>();
+    private Path fileGitRoot;
+    private String fileBottomTab = "Problemas";
+    private boolean fileBottomVisible = true;
+    private VBox fileProblemView;
+    private Button fileProblemsTabButton;
+
+    Node files() {
+        if (activeEditor != null) {
+            if (data.fileAutoSave && activeEditor.document().dirty()) activeEditor.saveNow();
+            activeEditor.cancelPendingSave();
+            activeEditor = null;
+        }
+        Project project = project();
+        if (project.folder.isBlank() || !Files.isDirectory(Path.of(project.folder))) {
+            VBox page = page();
+            page.getChildren().addAll(heading("Arquivos", "Explore o projeto e revise as mudanças dos agentes."),
+                    emptyText("Vincule uma pasta ao projeto para abrir os arquivos."),
+                    button("Escolher pasta", "primary-button", () -> editProject(project)));
+            return scroll(page);
+        }
+        if (!filesProjectId.equals(project.id)) {
+            filesProjectId = project.id;
+            selectedFile = "";
+            fileViewMode = "Código";
+            openFiles.clear();
+            expandedFileFolders.clear();
+            fileChangesScrollPosition = 0;
+        }
+        Path folder = Path.of(project.folder).toAbsolutePath().normalize();
+        Path gitRoot = GitFolderSelection.repository(project, gitService);
+        fileGitRoot = gitRoot;
+        boolean isGit = gitRoot != null;
+        List<GitService.Change> changes = isGit ? gitService.changes(gitRoot) : List.of();
+        Map<String, GitService.Change> byPath = new HashMap<>();
+        List<GitService.Change> visibleChanges = new ArrayList<>();
+        for (GitService.Change change : changes) {
+            String workspacePath = GitFolderSelection.workspacePath(folder, gitRoot, change.path());
+            if (workspacePath == null) continue;
+            byPath.put(workspacePath, change);
+            visibleChanges.add(change);
+        }
+        fileGitChanges.clear();
+        fileGitChanges.putAll(byPath);
+        if (!selectedFile.isBlank() && !openFiles.contains(selectedFile)) openFiles.add(selectedFile);
+        if (!selectedFile.isBlank()) rememberFileFolders(selectedFile);
+        BorderPane layout = new BorderPane();
+        layout.getStyleClass().add("files-layout");
+        layout.setLeft(fileSidebar(project, folder, gitRoot, visibleChanges, byPath));
+        layout.setCenter(fileViewer(project, folder, byPath.get(selectedFile.replace('\\', '/'))));
+        return layout;
+    }
+
+    Node fileSidebar(Project project, Path folder, Path gitRoot, List<GitService.Change> changes,
+                             Map<String, GitService.Change> byPath) {
+        boolean isGit = gitRoot != null;
+        VBox sidebar = new VBox(7);
+        sidebar.getStyleClass().add("files-sidebar");
+        sidebar.setPrefWidth(382);
+        sidebar.setMinWidth(330);
+        sidebar.setMaxWidth(430);
+        Label title = label("Arquivos", "files-title");
+        title.setWrapText(false);
+        Label branch = label(isGit ? gitService.branch(gitRoot) : "Sem Git", "files-branch");
+        branch.setWrapText(false);
+        branch.setTextOverrun(OverrunStyle.CENTER_ELLIPSIS);
+        branch.setMaxWidth(255);
+        branch.setTooltip(new Tooltip(branch.getText()));
+        Button chooseGit = button("Pasta Git", "files-icon-action", () -> chooseFileGitFolder(project, folder, "files"));
+        chooseGit.setTooltip(new Tooltip(isGit ? "Repositório: " + gitRoot : "Escolher um repositório dentro do projeto"));
+        HBox top = row(7, title, grow(), chooseGit, button("Atualizar", "files-icon-action", this::refreshFileView));
+        top.getStyleClass().add("files-top");
+        HBox branchBar = row(8, UiIcons.icon("git-branch", 16), branch);
+        branchBar.getStyleClass().add("files-branch-bar");
+        if (isGit) {
+            long modified = changes.stream().filter(change -> !GitFolderSelection.badge(change).equals("U")
+                    && !GitFolderSelection.badge(change).equals("A")).count();
+            long created = changes.size() - modified;
+            HBox counts = row(7, label(modified + " modificados", "files-count-modified"),
+                    label(created + " novos", "files-count-new"));
+            counts.getStyleClass().add("files-change-counts");
+            VBox summary = new VBox(7, branchBar, counts);
+            summary.getStyleClass().add("files-git-summary");
+            sidebar.getChildren().addAll(top, summary);
+        } else {
+            sidebar.getChildren().addAll(top, branchBar,
+                    label("Escolha a subpasta que contém o repositório Git.", "files-no-git"));
+        }
+        TextField search = field("", "Ir para arquivo… (Enter)");
+        search.getStyleClass().add("files-search");
+        search.setOnAction(event -> {
+            String found = findProjectFile(folder, search.getText());
+            if (found == null) alert("Arquivo", "Nenhum arquivo encontrado com esse nome.");
+            else openFile(found);
+        });
+
+        VBox version = new VBox(7);
+        if (isGit) {
+            TextField commit = field("", "Mensagem do commit");
+            commit.setMaxWidth(Double.MAX_VALUE);
+            long staged = changes.stream().filter(GitService.Change::staged).count();
+            Button commitButton = button("Fazer commit de " + staged + " arquivo(s) preparado(s)", "primary-button files-commit", () -> {
+                if (fileDocuments.values().stream().anyMatch(ProjectFileEditor.Document::dirty)) {
+                    alert("Commit", "Salve ou descarte as alterações abertas no editor antes de fazer o commit.");
+                    return;
+                }
+                if (commit.getText().isBlank()) { alert("Commit", "Escreva uma mensagem para o commit."); return; }
+                if (!confirm("Fazer commit", "Confirmar o commit dos arquivos preparados?")) return;
+                String output = gitService.commit(gitRoot, commit.getText().trim());
+                if (!output.isBlank()) alert("Git", output);
+                show("files");
+            });
+            commitButton.setDisable(staged == 0);
+            commitButton.setMaxWidth(Double.MAX_VALUE);
+            version.getChildren().addAll(commit, commitButton);
+            int ahead = gitService.aheadCount(gitRoot);
+            if (ahead > 0) {
+                Button push = button("↑ Enviar " + ahead + " commit(s)", "files-push-button", () -> {
+                    if (!confirm("Enviar commits", "Enviar os commits locais desta branch para o remoto?")) return;
+                    String result = gitService.push(gitRoot);
+                    if (!result.isBlank()) alert("Git push", result);
+                    show("files");
+                });
+                push.setMaxWidth(Double.MAX_VALUE);
+                version.getChildren().add(push);
+            }
+        } else {
+            version.getChildren().add(label("Esta pasta não é um repositório Git.", "tiny-muted"));
+        }
+        VBox changed = new VBox(2);
+        long staged = changes.stream().filter(GitService.Change::staged).count();
+        changed.getChildren().add(label("PREPARADAS · " + staged, "files-eyebrow"));
+        changes.stream().filter(GitService.Change::staged).forEach(c -> changed.getChildren().add(fileChangeRow(folder, gitRoot, c)));
+        long working = changes.stream().filter(this::hasWorkingChange).count();
+        changed.getChildren().add(label("ALTERAÇÕES · " + working, "files-eyebrow"));
+        changes.stream().filter(this::hasWorkingChange).forEach(c -> changed.getChildren().add(fileChangeRow(folder, gitRoot, c)));
+        if (changes.isEmpty()) changed.getChildren().add(label("Nenhuma alteração", "tiny-muted"));
+        ScrollPane changeScroll = new ScrollPane(changed);
+        changeScroll.setFitToWidth(true);
+        changeScroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        changeScroll.getStyleClass().add("files-changes-scroll");
+        changeScroll.setPrefHeight(Math.min(292, Math.max(95, 56 + changes.size() * 31)));
+        changeScroll.setMinHeight(80);
+        changeScroll.setVvalue(fileChangesScrollPosition);
+        changeScroll.vvalueProperty().addListener((obs, old, value) -> fileChangesScrollPosition = value.doubleValue());
+        VBox sourceControl = new VBox(6, version, changeScroll);
+        if (isGit) {
+            sourceControl.getStyleClass().add("files-source-control");
+            sidebar.getChildren().add(sourceControl);
+        }
+        sidebar.getChildren().add(search);
+        sidebar.getChildren().add(label("EXPLORADOR", "files-eyebrow"));
+        TreeItem<Path> rootItem = new TreeItem<>(folder);
+        rootItem.setExpanded(true);
+        populateFileFolder(rootItem, folder, byPath);
+        TreeView<Path> explorer = new TreeView<>(rootItem);
+        explorer.setShowRoot(false);
+        explorer.getStyleClass().add("files-tree");
+        explorer.setCellFactory(view -> new TreeCell<>() {
+            @Override protected void updateItem(Path item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) { setText(null); setGraphic(null); setTooltip(null); return; }
+                boolean directory = Files.isDirectory(item);
+                Path parent = getTreeItem() == null || getTreeItem().getParent() == null
+                        ? folder : getTreeItem().getParent().getValue();
+                String name = parent == null ? item.getFileName().toString()
+                        : parent.relativize(item).toString().replace('\\', '/');
+                Label nameLabel = label(name, "files-tree-name");
+                nameLabel.setTextOverrun(OverrunStyle.CENTER_ELLIPSIS);
+                nameLabel.setMaxWidth(Double.MAX_VALUE);
+                HBox.setHgrow(nameLabel, Priority.ALWAYS);
+                HBox graphic = row(7, FileKindIcon.forPath(item, directory,
+                        getTreeItem() != null && getTreeItem().isExpanded()), nameLabel);
+                setTooltip(new Tooltip(item.toString()));
+                getStyleClass().removeAll("files-tree-changed", "files-tree-untracked", "files-tree-added", "files-tree-deleted");
+                String relative = folder.relativize(item).toString().replace('\\', '/');
+                GitService.Change change = byPath.get(relative);
+                if (directory && change == null) {
+                    change = byPath.entrySet().stream().filter(entry -> entry.getKey().startsWith(relative + "/"))
+                            .map(Map.Entry::getValue).findFirst().orElse(null);
+                }
+                if (change != null) {
+                    getStyleClass().add(GitFolderSelection.statusClass(change));
+                    Label badge = label(directory ? "●" : GitFolderSelection.badge(change), gitBadgeClass(change));
+                    graphic.getChildren().add(badge);
+                }
+                graphic.prefWidthProperty().bind(view.widthProperty().subtract(62));
+                setText(null);
+                setGraphic(graphic);
+            }
+        });
+        explorer.getSelectionModel().selectedItemProperty().addListener((obs, old, item) -> {
+            if (item != null && item.getValue() != null && Files.isRegularFile(item.getValue())) {
+                fileViewMode = "Código";
+                openFile(folder.relativize(item.getValue()).toString().replace('\\', '/'));
+            }
+        });
+        VBox.setVgrow(explorer, Priority.ALWAYS);
+        sidebar.getChildren().add(explorer);
+        return sidebar;
+    }
+
+    Node fileChangeRow(Path folder, Path gitRoot, GitService.Change change) {
+        String path = GitFolderSelection.workspacePath(folder, gitRoot, change.path());
+        String name = path.substring(path.lastIndexOf('/') + 1);
+        String parent = path.contains("/") ? path.substring(0, path.lastIndexOf('/')) : "";
+        String status = GitFolderSelection.badge(change);
+        Label filename = label(name, "files-change-name");
+        filename.getStyleClass().add(GitFolderSelection.statusClass(change));
+        filename.setWrapText(false);
+        filename.setTextOverrun(OverrunStyle.CENTER_ELLIPSIS);
+        HBox.setHgrow(filename, Priority.ALWAYS);
+        Label parentLabel = label(parent, "files-change-parent");
+        parentLabel.setWrapText(false);
+        parentLabel.setTextOverrun(OverrunStyle.CENTER_ELLIPSIS);
+        parentLabel.setMaxWidth(74);
+        Label marker = label(status, gitBadgeClass(change));
+        HBox content = row(8, FileKindIcon.forPath(Path.of(path), false, false), filename, parentLabel, marker);
+        Button button = button("", "files-change-button", () -> {
+            fileViewMode = "Diff";
+            fileDiffMode = "Lado a lado";
+            openFile(path);
+        });
+        button.setGraphic(content);
+        button.setMaxWidth(Double.MAX_VALUE);
+        button.setTooltip(new Tooltip(path));
+        if (path.equals(selectedFile.replace('\\', '/'))) button.getStyleClass().add("selected");
+        if (status.equals("D")) marker.getStyleClass().add("files-deleted");
+        return button;
+    }
+
+    private String gitBadgeClass(GitService.Change change) {
+        return switch (GitFolderSelection.statusClass(change)) {
+            case "files-tree-untracked" -> "files-tree-badge-new";
+            case "files-tree-added" -> "files-tree-badge-added";
+            case "files-tree-deleted" -> "files-tree-badge-deleted";
+            default -> "files-tree-badge";
+        };
+    }
+
+
+    void openFile(String path) {
+        if (activeEditor != null) {
+            if (data.fileAutoSave && activeEditor.document().dirty()) activeEditor.saveNow();
+            activeEditor.cancelPendingSave();
+        }
+        selectedFile = path;
+        rememberFileFolders(path);
+        openFiles.remove(path);
+        openFiles.add(path);
+        Project current = project();
+        String key = current.id + ":" + path;
+        ProjectFileEditor.Document old = fileDocuments.get(key);
+        if (old != null && !old.dirty()) fileDocuments.remove(key);
+        show("files");
+    }
+
+    void refreshFileView() {
+        if (activeEditor != null && data.fileAutoSave && activeEditor.document().dirty()) activeEditor.saveNow();
+        fileDocuments.entrySet().removeIf(entry -> !entry.getValue().dirty());
+        show("files");
+    }
+
+    boolean canCloseWithFiles() {
+        if (data.fileAutoSave) {
+            for (ProjectFileEditor.Document document : fileDocuments.values()) {
+                if (!document.dirty()) continue;
+                try { document.save(); }
+                catch (IOException error) {
+                    alert("Salvar antes de sair", document.path() + ": " + error.getMessage());
+                    return false;
+                }
+            }
+            return true;
+        }
+        long dirty = fileDocuments.values().stream().filter(ProjectFileEditor.Document::dirty).count();
+        return dirty == 0 || confirm("Alterações não salvas",
+                "Há " + dirty + " arquivo(s) com alterações não salvas. Fechar o Maestro e descartar essas alterações?");
+    }
+
+    void closeFile(String path) {
+        Project current = project();
+        ProjectFileEditor.Document document = fileDocuments.get(current.id + ":" + path);
+        if (document != null && document.dirty() && data.fileAutoSave && selectedFile.equals(path)
+                && activeEditor != null) activeEditor.saveNow();
+        if (document != null && document.dirty()
+                && !confirm("Fechar arquivo", "Descartar as alterações não salvas de " + path + "?")) return;
+        if (activeEditor != null && selectedFile.equals(path)) activeEditor.cancelPendingSave();
+        fileDocuments.remove(current.id + ":" + path);
+        openFiles.remove(path);
+        if (selectedFile.equals(path)) selectedFile = openFiles.isEmpty() ? "" : openFiles.getLast();
+        show("files");
+    }
+
+    ProjectFileEditor.Document fileDocument(Project project, Path folder, String path) throws IOException {
+        String key = project.id + ":" + path;
+        ProjectFileEditor.Document document = fileDocuments.get(key);
+        if (document == null) {
+            document = projectFileEditor.open(folder, path);
+            fileDocuments.put(key, document);
+        }
+        return document;
+    }
+
+    String findProjectFile(Path folder, String query) {
+        if (query == null || query.isBlank()) return null;
+        String wanted = query.toLowerCase(Locale.ROOT).trim();
+        AtomicReference<Path> found = new AtomicReference<>();
+        try {
+            Files.walkFileTree(folder, java.util.Set.of(), 9, new SimpleFileVisitor<>() {
+                @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attributes) {
+                    return !dir.equals(folder) && excludedFileFolder(dir)
+                            ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
+                }
+
+                @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
+                    if (attributes.isRegularFile()
+                            && file.getFileName().toString().toLowerCase(Locale.ROOT).contains(wanted)) {
+                        found.set(file);
+                        return FileVisitResult.TERMINATE;
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override public FileVisitResult visitFileFailed(Path file, IOException error) {
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+            Path result = found.get();
+            return result == null ? null : folder.relativize(result).toString().replace('\\', '/');
+        } catch (IOException error) {
+            alert("Buscar arquivo", error.getMessage());
+            return null;
+        }
+    }
+
+    boolean hasWorkingChange(GitService.Change change) {
+        return change.untracked() || change.status().length() > 1 && change.status().charAt(1) != ' ';
+    }
+
+    void rememberFileFolders(String path) {
+        String normalized = path.replace('\\', '/');
+        int slash = normalized.indexOf('/');
+        while (slash >= 0) {
+            expandedFileFolders.add(normalized.substring(0, slash).replace('/', '\\'));
+            slash = normalized.indexOf('/', slash + 1);
+        }
+    }
+
+    void populateFileFolder(TreeItem<Path> item, Path folder, Map<String, GitService.Change> byPath) {
+        if (!Files.isDirectory(item.getValue())) return;
+        item.getChildren().clear();
+        try (var stream = Files.list(item.getValue())) {
+            stream.filter(path -> !excludedFileFolder(path))
+                    .sorted(Comparator.comparing((Path p) -> !Files.isDirectory(p))
+                            .thenComparing(p -> p.getFileName().toString().toLowerCase(Locale.ROOT)))
+                    .limit(200).forEach(path -> {
+                        Path displayPath = compactFileFolder(path);
+                        TreeItem<Path> child = new TreeItem<>(displayPath);
+                        if (Files.isDirectory(displayPath)) {
+                            child.getChildren().add(new TreeItem<>());
+                            child.expandedProperty().addListener((obs, old, expanded) -> {
+                                String key = folder.relativize(displayPath).toString();
+                                if (expanded) { expandedFileFolders.add(key); populateFileFolder(child, folder, byPath); }
+                                else expandedFileFolders.remove(key);
+                            });
+                            if (expandedFileFolders.contains(folder.relativize(displayPath).toString())) child.setExpanded(true);
+                        }
+                        item.getChildren().add(child);
+                    });
+        } catch (IOException ignored) { }
+    }
+
+    Path compactFileFolder(Path path) {
+        if (!Files.isDirectory(path) || !path.getFileName().toString().equalsIgnoreCase("src")) return path;
+        Path current = path;
+        for (int depth = 0; depth < 5; depth++) {
+            try (var contents = Files.list(current)) {
+                List<Path> children = contents.filter(child -> !excludedFileFolder(child)).limit(2).toList();
+                if (children.size() != 1 || !Files.isDirectory(children.getFirst())) break;
+                current = children.getFirst();
+            } catch (IOException error) { break; }
+        }
+        return current;
+    }
+
+    boolean excludedFileFolder(Path path) {
+        String name = path.getFileName().toString();
+        return Files.isSymbolicLink(path) || name.equals(".git") || name.equals("target") || name.equals("node_modules")
+                || name.equals(".next") || name.equals(".tools") || name.equals(".idea");
+    }
+
+    Node fileViewer(Project project, Path folder, GitService.Change change) {
+        if (fileViewMode.equals("Diff")) return fileDiffViewer(project, folder, change);
+        return fileCodeViewer(project, folder, change);
+    }
+
+    Node fileCodeViewer(Project project, Path folder, GitService.Change change) {
+        BorderPane viewer = new BorderPane();
+        viewer.getStyleClass().add("file-viewer");
+        VBox top = new VBox(0, fileTabStrip());
+        if (selectedFile.isBlank()) {
+            viewer.setTop(top);
+            viewer.setCenter(label("Escolha um arquivo no explorador para visualizar e editar.", "files-editor-empty"));
+            return viewer;
+        }
+
+        Label pathLabel = label(selectedFile.replace("/", "  ›  "), "files-breadcrumb");
+        pathLabel.setTextOverrun(OverrunStyle.CENTER_ELLIPSIS);
+        pathLabel.setMaxWidth(490);
+        HBox breadcrumb = row(5, pathLabel, grow());
+        breadcrumb.getStyleClass().add("files-breadcrumb-row");
+        Button diffButton = button("Ver alterações", "outline-button files-action", () -> {
+            fileViewMode = "Diff";
+            fileDiffMode = "Lado a lado";
+            show("files");
+        });
+        diffButton.setDisable(change == null);
+        breadcrumb.getChildren().add(diffButton);
+        top.getChildren().add(breadcrumb);
+        viewer.setTop(top);
+
+        try {
+            ProjectFileEditor.Document document = fileDocument(project, folder, selectedFile);
+            Button saveButton = button("Salvar", "primary-button files-action", () -> {
+                if (activeEditor != null) activeEditor.saveNow();
+            });
+            saveButton.setGraphic(UiIcons.icon("save", 15));
+            saveButton.setDisable(!document.dirty());
+            CheckBox autoSave = new CheckBox("Salvar automaticamente");
+            autoSave.getStyleClass().add("files-autosave");
+            autoSave.setSelected(data.fileAutoSave);
+            autoSave.setTooltip(new Tooltip("Salva o arquivo após uma breve pausa na digitação"));
+            autoSave.selectedProperty().addListener((ignored, before, after) -> {
+                data.fileAutoSave = after;
+                save();
+                if (after) {
+                    for (ProjectFileEditor.Document openDocument : fileDocuments.values()) {
+                        if (!openDocument.dirty()) continue;
+                        try { openDocument.save(); }
+                        catch (IOException failure) { alert("Salvar arquivo", openDocument.path() + ": " + failure.getMessage()); }
+                    }
+                    if (activeEditor != null) activeEditor.refreshStatus();
+                    updateFileTabs();
+                }
+            });
+            breadcrumb.getChildren().addAll(autoSave, saveButton);
+            Runnable update = () -> {
+                        saveButton.setDisable(!document.dirty());
+                        updateFileTabs();
+                        if (fileBottomTab.equals("Problemas") && fileProblemView != null && activeEditor != null)
+                            updateFileProblems(document, activeEditor);
+                    };
+            FileEditorPane editor = new FileEditorPane(document, () -> data.fileAutoSave,
+                    message -> alert("Salvar arquivo", message), update, update);
+            activeEditor = editor;
+            viewer.setCenter(editor);
+            viewer.setBottom(fileBottomPanel(project, document, editor));
+        } catch (IOException error) {
+            activeEditor = null;
+            viewer.setCenter(label(error.getMessage(), "files-editor-empty"));
+        }
+        return viewer;
+    }
+
+    private record FileMarker(int line, String text) { }
+
+    private List<FileMarker> fileMarkers(ProjectFileEditor.Document document) {
+        List<FileMarker> markers = new ArrayList<>();
+        String[] lines = document.text().split("\n", -1);
+        for (int index = 0; index < Math.min(lines.length, 20_000) && markers.size() < 40; index++) {
+            String upper = lines[index].toUpperCase(Locale.ROOT);
+            if (!upper.contains("TODO") && !upper.contains("FIXME") && !upper.contains("HACK")) continue;
+            String detail = lines[index].trim();
+            markers.add(new FileMarker(index + 1, detail.length() > 145 ? detail.substring(0, 145) + "…" : detail));
+        }
+        return markers;
+    }
+
+    private void updateFileProblems(ProjectFileEditor.Document document, FileEditorPane editor) {
+        if (fileProblemView == null) return;
+        List<FileMarker> markers = fileMarkers(document);
+        if (fileProblemsTabButton != null) fileProblemsTabButton.setText("Problemas (" + markers.size() + ")");
+        fileProblemView.getChildren().clear();
+        if (markers.isEmpty()) {
+            fileProblemView.getChildren().add(label("Nenhum marcador TODO, FIXME ou HACK neste arquivo.", "files-problems-empty"));
+            return;
+        }
+        for (FileMarker marker : markers) {
+            Label detail = label(marker.text(), "files-problem-detail");
+            detail.setTextOverrun(OverrunStyle.ELLIPSIS);
+            detail.setMaxWidth(Double.MAX_VALUE);
+            HBox.setHgrow(detail, Priority.ALWAYS);
+            Label location = label(Path.of(document.path()).getFileName() + ":" + marker.line(), "files-problem-location");
+            Button item = button("", "files-problem-row", () -> editor.goToLine(marker.line()));
+            item.setGraphic(row(9, new Circle(3.5, Color.web("#e4b55d")), detail, location));
+            item.setMaxWidth(Double.MAX_VALUE);
+            fileProblemView.getChildren().add(item);
+        }
+    }
+
+    private Node fileBottomPanel(Project project, ProjectFileEditor.Document document, FileEditorPane editor) {
+        VBox panel = new VBox();
+        panel.getStyleClass().add("files-bottom-panel");
+        Button problems = button("Problemas", "files-bottom-tab", () -> {
+            fileBottomTab = "Problemas";
+            fileBottomVisible = true;
+            show("files");
+        });
+        Button terminal = button("Terminal", "files-bottom-tab", () -> {
+            fileBottomTab = "Terminal";
+            fileBottomVisible = true;
+            show("files");
+        });
+        if (fileBottomTab.equals("Problemas")) problems.getStyleClass().add("selected");
+        else terminal.getStyleClass().add("selected");
+        fileProblemsTabButton = problems;
+        Button collapse = button(fileBottomVisible ? "⌄" : "⌃", "files-bottom-collapse", () -> {
+            fileBottomVisible = !fileBottomVisible;
+            show("files");
+        });
+        collapse.setTooltip(new Tooltip(fileBottomVisible ? "Ocultar painel" : "Mostrar painel"));
+        HBox tabs = row(3, problems, terminal, grow(), collapse);
+        tabs.getStyleClass().add("files-bottom-tabs");
+        panel.getChildren().add(tabs);
+        if (fileBottomVisible) {
+            Node content;
+            if (fileBottomTab.equals("Terminal")) {
+                fileProblemView = null;
+                content = fileInlineTerminal(project);
+            } else {
+                fileProblemView = new VBox(3);
+                fileProblemView.getStyleClass().add("files-problems-content");
+                updateFileProblems(document, editor);
+                ScrollPane scroll = new ScrollPane(fileProblemView);
+                scroll.setFitToWidth(true);
+                scroll.getStyleClass().add("files-problems-scroll");
+                content = scroll;
+            }
+            panel.getChildren().add(content);
+            VBox.setVgrow(content, Priority.ALWAYS);
+            panel.setPrefHeight(205);
+        } else {
+            fileProblemView = null;
+        }
+        HBox footer = row(9,
+                button(fileBottomVisible ? "Ocultar painel" : "Mostrar painel", "files-panel-button", () -> {
+                    fileBottomVisible = !fileBottomVisible;
+                    show("files");
+                }), grow(), editor.statusBar());
+        footer.getStyleClass().add("files-lower-panel");
+        panel.getChildren().add(footer);
+        return panel;
+    }
+
+    private Node fileInlineTerminal(Project project) {
+        TerminalSession session = selectedTerminal(project.id);
+        if (session == null) {
+            VBox empty = new VBox(9, label("Nenhum terminal aberto neste projeto.", "files-problems-empty"),
+                    button("+ Abrir terminal", "outline-button", () -> startFileTerminal(project)));
+            empty.getStyleClass().add("files-terminal-empty");
+            return empty;
+        }
+        terminalViewSessionId = session.id();
+        TextArea output = new TextArea(session.output());
+        terminalOutputView = output;
+        output.setEditable(false);
+        output.setWrapText(false);
+        output.getStyleClass().add("files-terminal-output");
+        VBox.setVgrow(output, Priority.ALWAYS);
+        terminalDirectoryView = label(session.currentDirectory(), "files-terminal-directory");
+        terminalDirectoryView.setTextOverrun(OverrunStyle.CENTER_ELLIPSIS);
+        terminalStatusView = label(session.busy() ? "Executando" : "Pronto", "files-terminal-directory");
+        TextField command = field("", "Digite um comando e pressione Enter");
+        terminalCommandView = command;
+        terminalCommandView.setDisable(!session.running());
+        terminalRunView = button("Executar ↵", "files-panel-button", () -> sendTerminalCommand(session, command));
+        terminalRunView.setDisable(!session.running());
+        command.setOnAction(event -> sendTerminalCommand(session, command));
+        HBox input = row(7, label("❯", "terminal-prompt"), command, terminalRunView);
+        HBox.setHgrow(command, Priority.ALWAYS);
+        VBox terminal = new VBox(2, row(6, terminalDirectoryView, grow(), terminalStatusView), output, input);
+        terminal.getStyleClass().add("files-inline-terminal");
+        return terminal;
+    }
+
+    private void startFileTerminal(Project project) {
+        int number = terminalNumbers.merge(project.id, 1, Integer::sum);
+        try {
+            TerminalSession session = new TerminalSession(project.id, "Terminal " + number,
+                    Path.of(project.folder).toAbsolutePath().normalize(), this::terminalChanged);
+            terminalsByProject.computeIfAbsent(project.id, ignored -> new ArrayList<>()).add(session);
+            selectedTerminalByProject.put(project.id, session.id());
+            show("files");
+        } catch (IOException exception) {
+            alert("Terminal", "Não foi possível abrir o terminal: " + exception.getMessage());
+        }
+    }
+
+    Node fileTabStrip() {
+        fileTabs = new HBox(0);
+        fileTabs.getStyleClass().add("files-tabs");
+        updateFileTabs();
+        ScrollPane scroll = new ScrollPane(fileTabs);
+        scroll.getStyleClass().add("files-tab-scroll");
+        scroll.setVbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
+        scroll.setFitToHeight(true);
+        scroll.setMinHeight(40);
+        scroll.setMaxHeight(42);
+        return scroll;
+    }
+
+    void updateFileTabs() {
+        if (fileTabs == null) return;
+        fileTabs.getChildren().clear();
+        if (openFiles.isEmpty()) {
+            fileTabs.getChildren().add(label("Nenhum arquivo aberto", "files-empty-tab"));
+            return;
+        }
+        Project current = project();
+        for (String path : List.copyOf(openFiles)) {
+            ProjectFileEditor.Document document = fileDocuments.get(current.id + ":" + path);
+            String name = Path.of(path).getFileName().toString();
+            String title = name + (document != null && document.dirty() ? "  ●" : "");
+            Button tab = button(title, "files-tab-name", () -> openFile(path));
+            tab.setGraphic(FileKindIcon.forPath(Path.of(path), false, false));
+            tab.setTooltip(new Tooltip(path));
+            GitService.Change change = fileGitChanges.get(path.replace('\\', '/'));
+            Label state = change == null ? null : label(GitFolderSelection.badge(change), gitBadgeClass(change));
+            Button close = button("×", "files-tab-close", () -> closeFile(path));
+            close.setTooltip(new Tooltip("Fechar " + name));
+            HBox wrapper = state == null ? row(0, tab, close) : row(0, tab, state, close);
+            wrapper.getStyleClass().add("files-tab-item");
+            if (path.equals(selectedFile)) wrapper.getStyleClass().add("selected");
+            fileTabs.getChildren().add(wrapper);
+        }
+    }
+
+    Node fileDiffViewer(Project project, Path folder, GitService.Change change) {
+        BorderPane viewer = new BorderPane();
+        viewer.getStyleClass().add("file-viewer");
+        activeEditor = null;
+        VBox top = new VBox(0, fileTabStrip());
+
+        String content = "";
+        DiffParser.Result diff;
+        boolean source = change == null;
+        if (selectedFile.isBlank()) {
+            diff = diffParser.source("Selecione um arquivo à esquerda para abrir.");
+        } else if (change != null) {
+            content = gitService.fullDiff(fileGitRoot, change);
+            diff = change.untracked() ? diffParser.addedSource(content) : diffParser.parse(content);
+        } else {
+            Path file = folder.resolve(selectedFile).normalize();
+            if (!file.startsWith(folder) || !Files.isRegularFile(file)) content = "Arquivo indisponível.";
+            else try {
+                if (Files.size(file) > 2_000_000) content = "Arquivo grande demais para a prévia.";
+                else content = Files.readString(file, StandardCharsets.UTF_8);
+            } catch (IOException e) { content = "Não foi possível ler este arquivo: " + e.getMessage(); }
+            diff = diffParser.source(content);
+        }
+        HBox toolbar = new HBox(7);
+        toolbar.getStyleClass().add("files-toolbar");
+        Label pathLabel = label(selectedFile.isBlank() ? "Arquivos do projeto" : selectedFile, "files-path");
+        pathLabel.setWrapText(false);
+        pathLabel.setTextOverrun(OverrunStyle.CENTER_ELLIPSIS);
+        pathLabel.setMaxWidth(350);
+        pathLabel.setTooltip(new Tooltip(selectedFile));
+        toolbar.getChildren().addAll(pathLabel, grow());
+        toolbar.getChildren().add(button("Código", "files-mode-button", () -> {
+            fileViewMode = "Código";
+            show("files");
+        }));
+        if (!source) {
+            Label counts = label("+" + diff.added() + "  −" + diff.removed(), "files-diff-count");
+            counts.setWrapText(false);
+            toolbar.getChildren().add(counts);
+        }
+        Button unified = button("Unificado", "files-mode-button", () -> { fileDiffMode = "Unificado"; show("files"); });
+        Button split = button("Lado a lado", "files-mode-button", () -> { fileDiffMode = "Lado a lado"; show("files"); });
+        if (fileDiffMode.equals("Unificado")) unified.getStyleClass().add("selected");
+        else split.getStyleClass().add("selected");
+        toolbar.getChildren().addAll(unified, split);
+        if (change != null) {
+            if (!change.untracked() && change.status().indexOf('A') < 0) {
+                toolbar.getChildren().add(button("Reverter", "outline-button files-action", () -> {
+                    String changedPath = selectedFile.replace('\\', '/');
+                    ProjectFileEditor.Document pending = fileDocuments.get(project.id + ":" + changedPath);
+                    if (pending != null && pending.dirty()) {
+                        alert("Reverter alteração", "Salve ou feche as alterações não salvas antes de reverter este arquivo.");
+                        return;
+                    }
+                    if (!confirm("Reverter alteração", "Descartar todas as alterações de " + change.path() + "?")) return;
+                    String result = gitService.discard(fileGitRoot, change);
+                    if (!result.isBlank()) alert("Git", result);
+                    fileDocuments.remove(project.id + ":" + changedPath);
+                    show("files");
+                }));
+            }
+            toolbar.getChildren().add(button("Pedir ajuste", "outline-button files-action", () -> {
+                drafts.put(project.id + ":" + project.activeChat().id,
+                        "@Programador revise e ajuste o arquivo " + change.path() + ": ");
+                show("chat");
+            }));
+            toolbar.getChildren().add(button(change.staged() ? "Retirar" : "Preparar", "primary-button files-action", () -> {
+                ProjectFileEditor.Document pending = fileDocuments.get(project.id + ":" + selectedFile.replace('\\', '/'));
+                if (pending != null && pending.dirty()) {
+                    alert("Preparar alteração", "Salve as alterações de " + pending.path() + " antes de preparar ou retirar o arquivo.");
+                    return;
+                }
+                String result = change.staged() ? gitService.unstage(fileGitRoot, change) : gitService.stage(fileGitRoot, change);
+                if (!result.isBlank()) alert("Git", result);
+                show("files");
+            }));
+        }
+        top.getChildren().add(toolbar);
+        viewer.setTop(top);
+        viewer.setCenter(fileDiffList(diff));
+        String extension = selectedFile.contains(".") ? selectedFile.substring(selectedFile.lastIndexOf('.') + 1).toUpperCase(Locale.ROOT) : "Texto";
+        Label status = label(extension + "    UTF-8    " + diff.hunks() + " trecho(s) alterado(s)"
+                + (diff.truncated() ? "    Prévia limitada a 1.000 linhas" : ""), "files-status");
+        status.setWrapText(false);
+        viewer.setBottom(status);
+        return viewer;
+    }
+
+    Node fileDiffList(DiffParser.Result diff) {
+        if (fileDiffMode.equals("Lado a lado")) {
+            ListView<DiffParser.SideLine> list = new ListView<>(FXCollections.observableArrayList(diffParser.sideBySide(diff.lines())));
+            list.getStyleClass().add("files-diff-list");
+            list.setFixedCellSize(23);
+            list.setCellFactory(view -> new ListCell<>() {
+                @Override protected void updateItem(DiffParser.SideLine item, boolean empty) {
+                    super.updateItem(item, empty);
+                    setText(null);
+                    if (empty || item == null) setGraphic(null);
+                    else {
+                        HBox left = fileDiffHalf(item.left());
+                        HBox right = fileDiffHalf(item.right());
+                        left.getStyleClass().add("files-diff-left");
+                        left.prefWidthProperty().bind(list.widthProperty().subtract(20).divide(2));
+                        right.prefWidthProperty().bind(list.widthProperty().subtract(20).divide(2));
+                        left.maxWidthProperty().bind(left.prefWidthProperty());
+                        right.maxWidthProperty().bind(right.prefWidthProperty());
+                        setGraphic(row(0, left, right));
+                    }
+                    getStyleClass().removeAll("files-row-add", "files-row-remove", "files-row-hunk");
+                }
+            });
+            return list;
+        }
+        ListView<DiffParser.Line> list = new ListView<>(FXCollections.observableArrayList(diff.lines()));
+        list.getStyleClass().add("files-diff-list");
+        list.setFixedCellSize(23);
+        list.setCellFactory(view -> new ListCell<>() {
+            @Override protected void updateItem(DiffParser.Line item, boolean empty) {
+                super.updateItem(item, empty);
+                getStyleClass().removeAll("files-row-add", "files-row-remove", "files-row-hunk", "files-row-section");
+                if (empty || item == null) { setGraphic(null); setTooltip(null); return; }
+                setGraphic(fileDiffHalf(item));
+                if (item.kind() == '+') getStyleClass().add("files-row-add");
+                else if (item.kind() == '-') getStyleClass().add("files-row-remove");
+                else if (item.kind() == 'h') getStyleClass().add("files-row-hunk");
+                else if (item.kind() == 's') getStyleClass().add("files-row-section");
+                setTooltip(item.text().length() > 240 ? new Tooltip(item.text().substring(0, Math.min(1000, item.text().length()))) : null);
+            }
+        });
+        return list;
+    }
+
+    HBox fileDiffHalf(DiffParser.Line line) {
+        String text = line == null ? "" : line.text();
+        Label oldNumber = label(line == null || line.oldNumber() == 0 ? "" : Integer.toString(line.oldNumber()), "files-line-number");
+        Label newNumber = label(line == null || line.newNumber() == 0 ? "" : Integer.toString(line.newNumber()), "files-line-number");
+        oldNumber.setWrapText(false);
+        newNumber.setWrapText(false);
+        String visibleText = text.length() > 360 ? text.substring(0, 360) + "…" : text;
+        HBox code = new HBox();
+        code.getStyleClass().add("files-code");
+        code.setAlignment(Pos.CENTER_LEFT);
+        if (line != null && (line.kind() == 'h' || line.kind() == 's' || line.kind() == 'm')) {
+            Text plain = new Text(visibleText);
+            plain.getStyleClass().addAll("files-code-token", "code-plain");
+            code.getChildren().add(plain);
+        } else {
+            for (CodeHighlighting.Segment segment : CodeHighlighting.segments(visibleText)) {
+                Text token = new Text(segment.text());
+                token.getStyleClass().addAll("files-code-token", segment.style().isEmpty() ? "code-plain" : segment.style());
+                code.getChildren().add(token);
+            }
+        }
+        Rectangle clip = new Rectangle();
+        clip.widthProperty().bind(code.widthProperty());
+        clip.heightProperty().bind(code.heightProperty());
+        code.setClip(clip);
+        code.setMinWidth(0);
+        code.setMaxWidth(Double.MAX_VALUE);
+        HBox half = row(0, oldNumber, newNumber, code);
+        HBox.setHgrow(code, Priority.ALWAYS);
+        HBox.setHgrow(half, Priority.ALWAYS);
+        half.setMinWidth(0);
+        if (line != null && line.kind() == '+') half.getStyleClass().add("files-row-add");
+        if (line != null && line.kind() == '-') half.getStyleClass().add("files-row-remove");
+        if (line != null && line.kind() == 'h') half.getStyleClass().add("files-row-hunk");
+        return half;
+    }
+
+}

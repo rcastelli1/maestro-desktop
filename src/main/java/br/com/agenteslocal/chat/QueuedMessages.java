@@ -34,7 +34,7 @@ public final class QueuedMessages {
         if ("up".equals(direction) || "top".equals(direction)) {
             for (int index = current - 1; index >= 0; index--) {
                 Task candidate = project.tasks.get(index);
-                if (pending(candidate) && task.agentId.equals(candidate.agentId)) {
+                if (pending(candidate) && sameQueue(task, candidate)) {
                     target = index;
                     if ("up".equals(direction)) break;
                 }
@@ -42,7 +42,7 @@ public final class QueuedMessages {
         } else if ("down".equals(direction)) {
             for (int index = current + 1; index < project.tasks.size(); index++) {
                 Task candidate = project.tasks.get(index);
-                if (pending(candidate) && task.agentId.equals(candidate.agentId)) {
+                if (pending(candidate) && sameQueue(task, candidate)) {
                     target = index;
                     break;
                 }
@@ -52,5 +52,10 @@ public final class QueuedMessages {
         project.tasks.remove(current);
         project.tasks.add(target, task);
         return true;
+    }
+
+    public static boolean sameQueue(Task first, Task second) {
+        if (!first.agentId.equals(second.agentId)) return false;
+        return !ChatThread.CODEX_ID.equals(first.agentId) || first.chatId.equals(second.chatId);
     }
 }

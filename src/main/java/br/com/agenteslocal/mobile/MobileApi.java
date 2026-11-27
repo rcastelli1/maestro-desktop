@@ -156,7 +156,11 @@ public final class MobileApi implements MobileBridgeServer.Handler {
             }
             if ("POST".equals(method)) {
                 String privateAgentId = value(request.body(), "privateAgentId").trim();
+                boolean codexChat = request.body().has("codexChat")
+                        && request.body().get("codexChat").getAsBoolean();
                 String name = value(request.body(), "name").trim();
+                if (codexChat && !privateAgentId.isBlank())
+                    throw fail(400, "Um chat Codex não pode ter agente destinatário.");
                 if (!privateAgentId.isBlank()) {
                     Agent agent = project.agent(privateAgentId);
                     if (agent == null) throw fail(404, "Agente não encontrado.");
@@ -171,6 +175,7 @@ public final class MobileApi implements MobileBridgeServer.Handler {
                         throw fail(409, "Já existe uma conversa com este nome.");
                 }
                 ChatThread chat = new ChatThread(); chat.name = name; chat.privateAgentId = privateAgentId;
+                chat.codexChat = codexChat;
                 project.chats.add(chat);
                 repository.save(workspace.get());
                 actions.changed(project);
@@ -339,9 +344,10 @@ public final class MobileApi implements MobileBridgeServer.Handler {
                 ? body.getAsJsonArray("attachments") : new JsonArray();
         if (text.isBlank() && files.isEmpty()) throw fail(400, "Escreva uma mensagem ou anexe um arquivo.");
         if (files.size() > 4) throw fail(400, "Envie no máximo quatro anexos por mensagem.");
+        String agentId = value(body, "agentId");
         Agent agent = chat.isPrivate() ? project.agent(chat.privateAgentId)
-                : project.agent(value(body, "agentId"));
-        if (agent == null) throw fail(400, "Selecione um agente para receber a mensagem.");
+                : agentId.isBlank() ? project.defaultAgent() : project.agent(agentId);
+        if (agent == null && !chat.isCodex()) throw fail(400, "Selecione um agente para receber a mensagem.");
         String replyId = value(body, "replyToMessageId");
         ChatMessage reply = replyId.isBlank() ? null : chat.messages.stream()
                 .filter(item -> item.id.equals(replyId)).findFirst().orElse(null);
@@ -427,6 +433,7 @@ public final class MobileApi implements MobileBridgeServer.Handler {
         JsonObject json = object();
         json.addProperty("id", project.id); json.addProperty("name", project.name);
         json.addProperty("description", project.description);
+        json.addProperty("defaultAgentId", project.defaultAgentId);
         json.addProperty("agentCount", project.agents.size());
         json.addProperty("activeTaskCount", project.tasks.stream().filter(task -> "Em andamento".equals(task.status)).count());
         json.addProperty("pendingApprovalCount", project.approvals.stream().filter(item -> "Pendente".equals(item.status)).count());
@@ -455,7 +462,8 @@ public final class MobileApi implements MobileBridgeServer.Handler {
         JsonObject json = object();
         json.addProperty("id", chat.id); json.addProperty("name", chat.name);
         json.addProperty("privateAgentId", chat.privateAgentId);
-        json.addProperty("lastText", chat.messages.isEmpty() ? "" : chat.messages.getLast().text);
+        json.addProperty("codexChat", chat.codexChat);
+        json.addProperty("lastText", chat.messages.isEmpty() ? "" : mobileMessageText(chat.messages.getLast()));
         json.addProperty("lastTime", chat.messages.isEmpty() ? "" : chat.messages.getLast().time);
         json.addProperty("messageCount", chat.messages.size());
         return json;
@@ -464,10 +472,24 @@ public final class MobileApi implements MobileBridgeServer.Handler {
         JsonObject json = object();
         json.addProperty("id", message.id); json.addProperty("kind", message.kind);
         json.addProperty("agentId", message.agentId); json.addProperty("sender", message.sender);
-        json.addProperty("text", message.text); json.addProperty("time", message.time);
+        json.addProperty("text", mobileMessageText(message)); json.addProperty("time", message.time);
         json.addProperty("taskId", message.taskId);
         json.addProperty("replyToMessageId", message.replyToMessageId);
         json.addProperty("replySender", message.replySender); json.addProperty("replyText", message.replyText);
+        json.addProperty("replySelectionStart", message.replySelectionStart);
+        json.addProperty("replySelectionEnd", message.replySelectionEnd);
+        JsonArray annotations = new JsonArray();
+        if (message.annotations != null) message.annotations.forEach(note -> {
+            JsonObject entry = object();
+            entry.addProperty("messageId", note.messageId);
+            entry.addProperty("sender", note.sender);
+            entry.addProperty("quote", note.quote);
+            entry.addProperty("comment", note.comment);
+            entry.addProperty("start", note.start);
+            entry.addProperty("end", note.end);
+            annotations.add(entry);
+        });
+        json.add("annotations", annotations);
         JsonArray attachments = new JsonArray();
         if (message.attachments != null) message.attachments.forEach(path -> {
             String id = Path.of(path).getFileName().toString();
@@ -478,6 +500,15 @@ public final class MobileApi implements MobileBridgeServer.Handler {
         });
         json.add("attachments", attachments);
         return json;
+    }
+    private String mobileMessageText(ChatMessage message) {
+        String text = message.text == null ? "" : message.text;
+        if (message.annotations == null || message.annotations.isEmpty()) return text;
+        StringBuilder result = new StringBuilder();
+        message.annotations.forEach(note -> result.append("Trecho de ").append(note.sender)
+                .append(": “").append(note.quote).append("”\n")
+                .append(note.comment).append("\n\n"));
+        return result.append(text).toString().trim();
     }
     private void addRecentMessages(JsonArray target, List<ChatMessage> source, String afterMessageId) {
         int start = Math.max(0, source.size() - 200);

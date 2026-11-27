@@ -9,7 +9,7 @@ import javafx.scene.Node;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
-import javafx.scene.control.TextField;
+import javafx.scene.control.TextInputControl;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.HBox;
@@ -26,7 +26,7 @@ import java.util.function.Consumer;
 public final class ChatMentionMenu {
     private record Mention(int start, int caret, String query) { }
 
-    private final TextField input;
+    private final TextInputControl input;
     private final List<Agent> agents;
     private final Consumer<Agent> onChosen;
     private final Popup popup = new Popup();
@@ -35,7 +35,7 @@ public final class ChatMentionMenu {
     private final Label empty = new Label("Nenhum agente encontrado");
     private Mention mention;
 
-    public ChatMentionMenu(TextField input, List<Agent> agents, Consumer<Agent> onChosen,
+    public ChatMentionMenu(TextInputControl input, List<Agent> agents, Consumer<Agent> onChosen,
                            String stylesheet) {
         this.input = input;
         this.agents = List.copyOf(agents);
@@ -131,6 +131,7 @@ public final class ChatMentionMenu {
     public boolean handleKey(KeyEvent event) {
         if (!popup.isShowing()) return false;
         KeyCode key = event.getCode();
+        if (key == KeyCode.ENTER && event.isShiftDown()) return false;
         if (key == KeyCode.DOWN) {
             results.getSelectionModel().selectNext();
             results.scrollTo(results.getSelectionModel().getSelectedIndex());
@@ -175,7 +176,8 @@ public final class ChatMentionMenu {
             if (Character.isLetterOrDigit(before) || before == '_') return null;
         }
         String query = text.substring(at + 1, end);
-        if (query.startsWith(" ") || query.indexOf('@') >= 0) return null;
+        if (query.startsWith(" ") || query.indexOf('@') >= 0
+                || query.indexOf('\n') >= 0 || query.indexOf('\r') >= 0) return null;
         return new Mention(at, end, query);
     }
 

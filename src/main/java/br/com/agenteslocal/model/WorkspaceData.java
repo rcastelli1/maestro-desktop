@@ -13,6 +13,9 @@ public final class WorkspaceData {
     public String activeProjectId = "";
     public String codexPath = "";
     public boolean reduceAnimations = false;
+    public boolean miniPlayerEnabled = true;
+    public boolean sidebarCollapsed = false;
+    public boolean fileAutoSave = false;
 
     public void normalize() {
         if (projects == null) projects = new ArrayList<>();
@@ -38,12 +41,23 @@ public final class WorkspaceData {
         public String name = "";
         public String description = "";
         public String folder = "";
+        public String gitFolder = "";
         public List<Agent> agents = new ArrayList<>();
+        public String defaultAgentId = "";
         /** Kept only to migrate projects saved before conversations were separated. */
         public List<ChatMessage> messages = new ArrayList<>();
         public List<ChatThread> chats = new ArrayList<>();
         public String activeChatId = "";
         public List<Task> tasks = new ArrayList<>();
+        /** Legacy board data, migrated into boards on load. */
+        public List<BoardColumn> boardColumns = new ArrayList<>();
+        public List<BoardCard> boardCards = new ArrayList<>();
+        public List<BoardSpace> boards = new ArrayList<>();
+        public List<JiraBoardLink> jiraBoards = new ArrayList<>();
+        public List<CalendarEvent> calendarEvents = new ArrayList<>();
+        public boolean googleCalendarEnabled;
+        public boolean microsoftCalendarEnabled;
+        public String activeBoardId = "";
         public List<ScheduledMessage> scheduledMessages = new ArrayList<>();
         public List<Approval> approvals = new ArrayList<>();
         public List<KnowledgeFile> knowledge = new ArrayList<>();
@@ -55,11 +69,37 @@ public final class WorkspaceData {
             if (name == null) name = "";
             if (description == null) description = "";
             if (folder == null) folder = "";
+            if (gitFolder == null) gitFolder = "";
             if (agents == null) agents = new ArrayList<>();
+            if (defaultAgentId == null) defaultAgentId = "";
             if (messages == null) messages = new ArrayList<>();
             if (chats == null) chats = new ArrayList<>();
             if (activeChatId == null) activeChatId = "";
             if (tasks == null) tasks = new ArrayList<>();
+            if (boardColumns == null) boardColumns = new ArrayList<>();
+            if (boardCards == null) boardCards = new ArrayList<>();
+            if (boards == null) boards = new ArrayList<>();
+            if (jiraBoards == null) jiraBoards = new ArrayList<>();
+            if (calendarEvents == null) calendarEvents = new ArrayList<>();
+            if (activeBoardId == null) activeBoardId = "";
+            boards.removeIf(board -> board == null);
+            jiraBoards.removeIf(link -> link == null);
+            if (boards.isEmpty()) {
+                BoardSpace originalBoard = new BoardSpace();
+                originalBoard.name = "Quadro principal";
+                originalBoard.columns = boardColumns;
+                originalBoard.cards = boardCards;
+                boards.add(originalBoard);
+            }
+            boardColumns = new ArrayList<>();
+            boardCards = new ArrayList<>();
+            boards.forEach(BoardSpace::normalize);
+            jiraBoards.forEach(JiraBoardLink::normalize);
+            calendarEvents.removeIf(event -> event == null);
+            calendarEvents.forEach(CalendarEvent::normalize);
+            if (boards.stream().noneMatch(board -> board.id.equals(activeBoardId))
+                    && jiraBoards.stream().noneMatch(board -> board.id.equals(activeBoardId)))
+                activeBoardId = boards.getFirst().id;
             if (scheduledMessages == null) scheduledMessages = new ArrayList<>();
             scheduledMessages.forEach(ScheduledMessage::normalize);
             if (approvals == null) approvals = new ArrayList<>();
@@ -107,6 +147,7 @@ public final class WorkspaceData {
                     agent.sessionId = "";
                 }
             }
+            ensureDefaultAgent();
         }
 
         public ChatThread activeChat() {
@@ -133,8 +174,28 @@ public final class WorkspaceData {
             return agents.stream().filter(a -> a.id.equals(agentId)).findFirst().orElse(null);
         }
 
+        public Agent defaultAgent() {
+            Agent chosen = agent(defaultAgentId);
+            return chosen != null ? chosen : agents.isEmpty() ? null : agents.getFirst();
+        }
+
+        public void ensureDefaultAgent() {
+            Agent chosen = defaultAgent();
+            defaultAgentId = chosen == null ? "" : chosen.id;
+        }
+
         public Task task(String taskId) {
             return tasks.stream().filter(t -> t.id.equals(taskId)).findFirst().orElse(null);
+        }
+
+        public BoardSpace board(String boardId) {
+            if (boardId == null) return null;
+            return boards.stream().filter(board -> board.id.equals(boardId)).findFirst().orElse(null);
+        }
+
+        public BoardSpace activeLocalBoard() {
+            BoardSpace selected = board(activeBoardId);
+            return selected == null ? boards.getFirst() : selected;
         }
 
         public static Project create(String name, String description, String folder) {
@@ -159,10 +220,168 @@ public final class WorkspaceData {
         }
     }
 
+    public static final class BoardColumn {
+        public String id = WorkspaceData.id();
+        public String title = "";
+
+        public void normalize() {
+            if (id == null || id.isBlank()) id = WorkspaceData.id();
+            if (title == null) title = "";
+        }
+    }
+
+    public static final class BoardSpace {
+        public String id = WorkspaceData.id();
+        public String name = "Novo quadro";
+        public List<BoardColumn> columns = new ArrayList<>();
+        public List<BoardCard> cards = new ArrayList<>();
+        public boolean allowEmptyColumns;
+        public boolean agentsCanMoveCards = true;
+
+        public void normalize() {
+            if (id == null || id.isBlank()) id = WorkspaceData.id();
+            if (name == null || name.isBlank()) name = "Quadro";
+            if (columns == null) columns = new ArrayList<>();
+            if (cards == null) cards = new ArrayList<>();
+            columns.removeIf(column -> column == null);
+            cards.removeIf(card -> card == null);
+            if (columns.isEmpty() && !allowEmptyColumns) {
+                for (String title : List.of("A fazer", "Em andamento", "Concluído")) {
+                    BoardColumn column = new BoardColumn();
+                    column.title = title;
+                    columns.add(column);
+                }
+            }
+            columns.forEach(BoardColumn::normalize);
+            cards.forEach(BoardCard::normalize);
+            for (BoardCard card : cards) {
+                if (columns.isEmpty()) break;
+                if (columns.stream().noneMatch(column -> column.id.equals(card.columnId)))
+                    card.columnId = columns.getFirst().id;
+            }
+        }
+    }
+
+    public static final class JiraBoardLink {
+        public String id = WorkspaceData.id();
+        public String cloudId = "";
+        public String siteName = "";
+        public String siteUrl = "";
+        public long boardId;
+        public String boardName = "";
+        public String displayName = "";
+        public String boardType = "";
+        public boolean onlyMine = true;
+
+        public void normalize() {
+            if (id == null || id.isBlank()) id = WorkspaceData.id();
+            if (cloudId == null) cloudId = "";
+            if (siteName == null) siteName = "";
+            if (siteUrl == null) siteUrl = "";
+            if (boardName == null) boardName = "";
+            if (displayName == null) displayName = "";
+            if (boardType == null) boardType = "";
+        }
+    }
+
+    public static final class BoardCard {
+        public String id = WorkspaceData.id();
+        public String columnId = "";
+        public String title = "";
+        public String description = "";
+        public String descriptionHtml = "";
+        public String startDate = "";
+        public String dueDate = "";
+        public List<BoardReminder> reminders = new ArrayList<>();
+        public int position;
+        public String createdAt = WorkspaceData.now();
+
+        public void normalize() {
+            if (id == null || id.isBlank()) id = WorkspaceData.id();
+            if (columnId == null) columnId = "";
+            if (title == null) title = "";
+            if (description == null) description = "";
+            if (descriptionHtml == null) descriptionHtml = "";
+            if (startDate == null) startDate = "";
+            if (dueDate == null) dueDate = "";
+            if (reminders == null) reminders = new ArrayList<>();
+            reminders.removeIf(reminder -> reminder == null);
+            reminders.forEach(BoardReminder::normalize);
+            if (createdAt == null) createdAt = WorkspaceData.now();
+        }
+    }
+
+    public static final class BoardReminder {
+        public String id = WorkspaceData.id();
+        public String text = "";
+        public long nextAt;
+        public String repeat = "none";
+        public boolean enabled = true;
+
+        public void normalize() {
+            if (id == null || id.isBlank()) id = WorkspaceData.id();
+            if (text == null) text = "";
+            if (!List.of("none", "daily", "weekly", "monthly").contains(repeat)) repeat = "none";
+        }
+    }
+
+    public static final class CalendarEvent {
+        public String id = WorkspaceData.id();
+        public String title = "";
+        public String description = "";
+        public String location = "";
+        public String start = "";
+        public String end = "";
+        public boolean allDay;
+        public String recurrence = "";
+        public String meetingUrl = "";
+        public String eventUrl = "";
+        public String dialIn = "";
+        public String calendarName = "Maestro";
+        public String provider = "maestro";
+        public List<CalendarAttendee> attendees = new ArrayList<>();
+
+        public void normalize() {
+            if (id == null || id.isBlank()) id = WorkspaceData.id();
+            if (title == null) title = "";
+            if (description == null) description = "";
+            if (location == null) location = "";
+            if (start == null) start = "";
+            if (end == null) end = "";
+            if (recurrence == null) recurrence = "";
+            if (meetingUrl == null) meetingUrl = "";
+            if (eventUrl == null) eventUrl = "";
+            if (dialIn == null) dialIn = "";
+            if (calendarName == null) calendarName = "Maestro";
+            if (provider == null) provider = "maestro";
+            if (attendees == null) attendees = new ArrayList<>();
+            attendees.removeIf(attendee -> attendee == null);
+            attendees.forEach(CalendarAttendee::normalize);
+        }
+    }
+
+    public static final class CalendarAttendee {
+        public String name = "";
+        public String email = "";
+        public String status = "";
+        public boolean organizer;
+
+        public void normalize() {
+            if (name == null) name = "";
+            if (email == null) email = "";
+            if (status == null) status = "";
+        }
+    }
+
     public static final class ChatThread {
+        public static final String CODEX_ID = "__codex__";
         public String id = WorkspaceData.id();
         public String name = "Nova conversa";
         public String privateAgentId = "";
+        public boolean codexChat;
+        public boolean codexMayReadOtherChats = true;
+        public boolean codexCanEditFiles;
+        public String codexSessionId = "";
         public String createdAt = WorkspaceData.now();
         public List<ChatMessage> messages = new ArrayList<>();
 
@@ -170,6 +389,7 @@ public final class WorkspaceData {
             if (id == null || id.isBlank()) id = WorkspaceData.id();
             if (name == null || name.isBlank()) name = "Nova conversa";
             if (privateAgentId == null) privateAgentId = "";
+            if (codexSessionId == null) codexSessionId = "";
             if (createdAt == null) createdAt = WorkspaceData.now();
             if (messages == null) messages = new ArrayList<>();
         }
@@ -177,6 +397,8 @@ public final class WorkspaceData {
         public boolean isPrivate() {
             return privateAgentId != null && !privateAgentId.isBlank();
         }
+
+        public boolean isCodex() { return codexChat; }
     }
 
     /** A message waiting for a local time or a Codex rate-limit window to renew. */
@@ -186,6 +408,9 @@ public final class WorkspaceData {
         public String agentId = "";
         public String text = "";
         public String replyToMessageId = "";
+        public String replyText = "";
+        public int replySelectionStart = -1;
+        public int replySelectionEnd = -1;
         public List<String> attachments = new ArrayList<>();
         public String kind = "time";
         public long dueAt;
@@ -199,6 +424,7 @@ public final class WorkspaceData {
             if (agentId == null) agentId = "";
             if (text == null) text = "";
             if (replyToMessageId == null) replyToMessageId = "";
+            if (replyText == null) replyText = "";
             if (attachments == null) attachments = new ArrayList<>();
             if (kind == null) kind = "time";
             if (lastError == null) lastError = "";
@@ -235,6 +461,26 @@ public final class WorkspaceData {
         }
     }
 
+    public static final class ChatAnnotation {
+        public String messageId = "";
+        public String sender = "";
+        public String quote = "";
+        public String comment = "";
+        public int start = -1;
+        public int end = -1;
+
+        public ChatAnnotation copy() {
+            ChatAnnotation result = new ChatAnnotation();
+            result.messageId = messageId;
+            result.sender = sender;
+            result.quote = quote;
+            result.comment = comment;
+            result.start = start;
+            result.end = end;
+            return result;
+        }
+    }
+
     public static final class ChatMessage {
         public String id = WorkspaceData.id();
         public String agentId = "";
@@ -247,6 +493,9 @@ public final class WorkspaceData {
         public String replyToMessageId = "";
         public String replySender = "";
         public String replyText = "";
+        public int replySelectionStart = -1;
+        public int replySelectionEnd = -1;
+        public List<ChatAnnotation> annotations = new ArrayList<>();
         public List<String> attachments = new ArrayList<>();
 
         public static ChatMessage of(String kind, String agentId, String sender, String text) {

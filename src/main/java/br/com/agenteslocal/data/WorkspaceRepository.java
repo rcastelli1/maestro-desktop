@@ -11,6 +11,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.FileVisitResult;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -100,6 +103,30 @@ public final class WorkspaceRepository {
 
     public Path home() {
         return home;
+    }
+
+    public void deleteProjectData(String projectId) throws IOException {
+        if (projectId == null || !projectId.matches("(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"))
+            throw new IOException("Identificador de projeto inválido.");
+        Path base = home.toAbsolutePath().normalize();
+        Path projects = base.resolve("projects");
+        Path target = projects.resolve(projectId).normalize();
+        if (!target.getParent().equals(projects) || Files.isSymbolicLink(base)
+                || Files.isSymbolicLink(projects))
+            throw new IOException("Pasta de dados do projeto inválida.");
+        if (!Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        Files.walkFileTree(target, new SimpleFileVisitor<>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                Files.delete(file);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override public FileVisitResult postVisitDirectory(Path directory, IOException error) throws IOException {
+                if (error != null) throw error;
+                Files.delete(directory);
+                return FileVisitResult.CONTINUE;
+            }
+        });
     }
 
     public void exportBackup(Path destination, char[] password) throws IOException {

@@ -17,6 +17,16 @@ $checks = @(
     'br.com.agenteslocal.mobile.QueuedMessagesCheck',
     'br.com.agenteslocal.mobile.ScheduledMessageCheck',
     'br.com.agenteslocal.mobile.FirebaseRemoteSettingsCheck',
+    'br.com.agenteslocal.data.AgentTransferCheck',
+    'br.com.agenteslocal.data.ProjectDeletionCheck',
+    'br.com.agenteslocal.board.BoardCheck',
+    'br.com.agenteslocal.board.BoardReminderCheck',
+    'br.com.agenteslocal.calendar.CalendarCheck',
+    'br.com.agenteslocal.board.JiraBoardCheck',
+    'br.com.agenteslocal.board.JiraMcpTransportCheck',
+    'br.com.agenteslocal.codex.CodexSandboxCheck',
+    'br.com.agenteslocal.codex.CodexConversationContextCheck',
+    'br.com.agenteslocal.codex.ChatAnnotationCheck',
     'br.com.agenteslocal.data.BackupSecurityCheck'
 )
 
@@ -26,4 +36,4 @@ foreach ($check in $checks) {
     if ($LASTEXITCODE -ne 0) { throw "Verificação falhou: $check" }
 }
 Remove-Item Env:AGENTES_LOCAL_HOME -ErrorAction SilentlyContinue
-Write-Host 'Compilação e verificações de fila, agendamento e backup: OK'
+Write-Host 'Compilação e verificações de fila, agendamento, agentes e backup: OK'

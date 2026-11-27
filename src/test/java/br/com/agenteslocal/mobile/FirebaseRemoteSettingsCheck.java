@@ -30,6 +30,14 @@ public final class FirebaseRemoteSettingsCheck {
         FirebaseRemoteSettings restored = FirebaseRemoteSettings.load(home);
         if (!restored.signedIn() || !restored.clientConfig().ownerUid().equals("User1234567890"))
             throw new AssertionError("UID não foi persistido");
+        if (Files.exists(home.resolve("firebase-remote.json")))
+            throw new AssertionError("Arquivo antigo com credenciais em texto simples não foi removido");
+        Path protectedFile = home.resolve("firebase-remote.dpapi");
+        if (!Files.isRegularFile(protectedFile))
+            throw new AssertionError("Configuração protegida não foi criada");
+        String protectedContents = Files.readString(protectedFile);
+        if (protectedContents.contains("existing-session") || protectedContents.contains(key))
+            throw new AssertionError("Credenciais visíveis no arquivo protegido");
         System.out.println("Migração do UID Firebase e sessão local: OK");
     }
 }

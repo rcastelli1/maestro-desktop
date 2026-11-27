@@ -69,6 +69,17 @@ public final class DiffParser {
         return new Result(List.copyOf(lines), 0, 0, 0, truncated);
     }
 
+    public Result addedSource(String content) {
+        List<Line> lines = new ArrayList<>();
+        int number = 1;
+        boolean truncated = false;
+        for (String raw : content.split("\\R", -1)) {
+            if (lines.size() >= MAX_LINES) { truncated = true; break; }
+            lines.add(new Line(0, number++, '+', raw));
+        }
+        return new Result(List.copyOf(lines), lines.size(), 0, 1, truncated);
+    }
+
     public List<SideLine> sideBySide(List<Line> lines) {
         List<SideLine> result = new ArrayList<>();
         List<Line> removed = new ArrayList<>();

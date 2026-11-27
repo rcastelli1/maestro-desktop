@@ -1,5 +1,6 @@
 package br.com.agenteslocal.knowledge;
 
+import br.com.agenteslocal.chat.LongTextAttachment;
 import br.com.agenteslocal.model.WorkspaceData.KnowledgeFile;
 import br.com.agenteslocal.model.WorkspaceData.Project;
 import org.apache.pdfbox.Loader;
@@ -104,8 +105,11 @@ public final class KnowledgeService {
             try {
                 if (Files.size(path) > MAX_SOURCE_BYTES) continue;
                 String text = extract(path);
+                int visibleLength = LongTextAttachment.isGenerated(path)
+                        ? Math.min(text.length(), LongTextAttachment.MAX_CHARACTERS)
+                        : Math.min(text.length(), 12_000);
                 result.append("\n[Anexo: ").append(path.getFileName()).append("]\n")
-                        .append(text, 0, Math.min(text.length(), 12_000)).append("\n");
+                        .append(text, 0, visibleLength).append("\n");
             } catch (IOException ignored) {
                 // O chat ainda mostra o nome do anexo quando o conteúdo não pode ser extraído.
             }

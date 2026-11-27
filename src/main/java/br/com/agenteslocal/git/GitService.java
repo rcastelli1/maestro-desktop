@@ -16,9 +16,31 @@ public final class GitService {
         return run(folder, "rev-parse", "--is-inside-work-tree").trim().equals("true");
     }
 
+    public Path repositoryRoot(Path folder) {
+        if (!Files.isDirectory(folder)) return null;
+        String output = run(folder, "rev-parse", "--show-toplevel").trim();
+        if (output.isBlank() || output.startsWith("fatal:") || output.startsWith("Git indispon")) return null;
+        try {
+            Path root = Path.of(output).toAbsolutePath().normalize();
+            return Files.isDirectory(root) ? root : null;
+        } catch (RuntimeException error) {
+            return null;
+        }
+    }
+
     public String branch(Path folder) {
         String branch = run(folder, "branch", "--show-current").trim();
         return branch.isBlank() ? "sem branch" : branch;
+    }
+
+    public int aheadCount(Path folder) {
+        String count = run(folder, "rev-list", "--count", "@{upstream}..HEAD").trim();
+        try { return Math.max(0, Integer.parseInt(count)); }
+        catch (NumberFormatException ignored) { return 0; }
+    }
+
+    public String push(Path folder) {
+        return run(folder, "push");
     }
 
     public List<Change> changes(Path folder) {
@@ -64,6 +86,13 @@ public final class GitService {
 
     public String stage(Path folder, Change change) {
         return run(folder, "add", "--", change.path());
+    }
+
+    public String fullDiff(Path folder, Change change) {
+        if (change.untracked()) return diff(folder, change);
+        String result = run(folder, "-c", "core.quotePath=false", "diff", "HEAD", "--no-ext-diff",
+                "--unified=10000", "--", change.path());
+        return result.startsWith("fatal:") ? diff(folder, change) : result;
     }
 
     public String unstage(Path folder, Change change) {
