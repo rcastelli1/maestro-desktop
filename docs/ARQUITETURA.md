@@ -10,7 +10,22 @@ Essa escolha combina separação de responsabilidades dentro de um único aplica
 
 ```text
 src/main/java/br/com/agenteslocal/
-  AgentManagerApp.java       Inicialização, telas JavaFX e coordenação ainda concentrada
+  AgentManagerApp.java       Ponto de entrada JavaFX
+  AgentManagerCore.java      Estado compartilhado e componentes básicos da interface
+  AgentManagerShell.java     Inicialização, navegação e ciclo de vida da janela
+  ProjectsScreen.java        Lista de projetos e visão geral
+  ChatScreen.java            Página de chat e composição de mensagens
+  ChatMessages.java          Exibição de mensagens, anexos e respostas
+  ChatExecution.java         Envio, fila, agendamento e execução dos agentes
+  AgentsScreen.java          Criação, edição, importação e exportação de agentes
+  TasksScreen.java           Tarefas e aprovações
+  TerminalsScreen.java       Terminais do projeto
+  FilesScreen.java           Arquivos e alterações Git
+  KnowledgeScreen.java       Base de conhecimento
+  IntegrationsScreen.java    MCPs e plugins
+  ModelsScreen.java          Conexão Codex, modelos e limites de uso
+  SettingsScreen.java        Configurações, segurança e acesso remoto
+  board/                    Quadros Maestro e integração Jira
   application/              Casos de uso compartilhados; começou pelo agendamento
   model/                    Estado persistido: projetos, agentes, chats e tarefas
   chat/                     Menções e regras da fila
@@ -48,7 +63,9 @@ As regras que escolhem destinatário, controlam fila, aprovam escrita e agendam 
 
 A cena JavaFX e as mutações do estado compartilhado são tratadas na thread da interface; Codex, plugins e consulta ao Firebase usam trabalhadores em segundo plano. A [documentação de concorrência JavaFX](https://docs.oracle.com/javase/8/javafx/interoperability-tutorial/concurrency.htm) recomenda manter operações demoradas fora da thread da interface. Novos casos de uso devem preservar essa regra e definir claramente quem pode alterar `WorkspaceData`.
 
-O desktop ainda concentra telas e coordenação em `AgentManagerApp.java`. No mobile, `App.tsx` apenas monta os providers: as telas ficam em `src/screens/`, os elementos reutilizáveis em `src/components/`, os tipos em `src/types/` e o estado com as ações em `src/core/useMaestroController.ts`. Esse controlador ainda é grande; a migração segura é incremental:
+No desktop, `AgentManagerApp.java` contém apenas o ponto de entrada. As telas estão em classes próprias; `AgentManagerCore` guarda o estado compartilhado e `AgentManagerShell` cuida da navegação e da janela. Essas classes ainda se encadeiam por herança para compartilhar o estado anterior sem alterar os fluxos do aplicativo. A próxima evolução é substituir esse acoplamento por controladores e serviços com dependências explícitas.
+
+No mobile, `App.tsx` apenas monta os providers: as telas ficam em `src/screens/`, os elementos reutilizáveis em `src/components/`, os tipos em `src/types/` e o estado com as ações em `src/core/useMaestroController.ts`. Esse controlador ainda é grande; a migração segura é incremental:
 
 1. Extrair envio de mensagem, fila e execução de tarefas para casos de uso Java sem dependência de JavaFX.
 2. Separar modelos de domínio dos objetos de persistência e dos DTOs da API mobile.
