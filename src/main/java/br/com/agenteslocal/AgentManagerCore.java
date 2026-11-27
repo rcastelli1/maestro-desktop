@@ -168,7 +168,7 @@ abstract class AgentManagerCore extends Application {
     String lastChatProjectId = "";
     VBox chatTimeline;
     VBox chatUsageHost;
-    ScrollPane chatHistory;
+    ChatHistory chatHistory;
     TextArea terminalOutputView;
     Label terminalDirectoryView;
     Label terminalStatusView;

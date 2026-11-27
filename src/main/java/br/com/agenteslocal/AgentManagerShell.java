@@ -27,7 +27,6 @@ import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
 import javafx.animation.TranslateTransition;
 import javafx.application.Platform;
-import javafx.geometry.Bounds;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.geometry.Rectangle2D;
@@ -386,15 +385,15 @@ abstract class AgentManagerShell extends AgentManagerCore {
 
     void show(String nextScreen) {
         String previousScreen = screen;
-        ChatScrollState previousChatScroll = previousScreen.equals("chat") && nextScreen.equals("chat")
-                ? captureChatScroll() : null;
-        boolean composerFocused = false;
-        int composerCaret = 0;
+        ChatHistory previousHistory = chatHistory;
+        String focusedChatField = "";
+        int chatCaret = 0;
         if (previousScreen.equals("chat") && nextScreen.equals("chat") && chatTimeline != null) {
             Node focus = root.getScene() == null ? null : root.getScene().getFocusOwner();
-            if (focus instanceof TextInputControl field && field.getStyleClass().contains("chat-input")) {
-                composerFocused = true;
-                composerCaret = field.getCaretPosition();
+            if (focus instanceof TextInputControl field) {
+                if (field.getStyleClass().contains("chat-input")) focusedChatField = ".chat-input";
+                else if (field.getStyleClass().contains("chat-search")) focusedChatField = ".chat-search";
+                chatCaret = field.getCaretPosition();
             }
         }
         screen = nextScreen;
@@ -423,24 +422,15 @@ abstract class AgentManagerShell extends AgentManagerCore {
         };
         root.setCenter(content);
         if (screen.equals("chat")) {
-            boolean restoreFocus = composerFocused;
-            int caret = composerCaret;
-            ScrollPane expectedHistory = chatHistory;
-            VBox expectedTimeline = chatTimeline;
-            String expectedChatId = lastChatId;
             root.applyCss();
             root.layout();
-            if (previousChatScroll != null && previousChatScroll.chatId().equals(expectedChatId))
-                restoreChatScroll(previousChatScroll, expectedHistory, expectedTimeline);
-            else expectedHistory.setVvalue(1);
-            if (restoreFocus) Platform.runLater(() -> {
-                if (!screen.equals("chat") || chatHistory != expectedHistory
-                        || !lastChatId.equals(expectedChatId)) return;
-                if (root.lookup(".chat-input") instanceof TextInputControl input) {
-                    input.requestFocus();
-                    input.positionCaret(Math.min(caret, input.getLength()));
-                }
-            });
+            if (chatHistory == previousHistory) chatHistory.restorePosition();
+            else chatHistory.goToEnd();
+            if (!focusedChatField.isEmpty() && chatHistory == previousHistory
+                    && root.lookup(focusedChatField) instanceof TextInputControl input) {
+                input.requestFocus();
+                input.positionCaret(Math.min(chatCaret, input.getLength()));
+            }
         }
         if (data.reduceAnimations || previousScreen.equals(screen)) return;
         FadeTransition fade = new FadeTransition(Duration.millis(180), content);
@@ -451,48 +441,6 @@ abstract class AgentManagerShell extends AgentManagerCore {
         slide.setFromY(10);
         slide.setToY(0);
         slide.play();
-    }
-
-    private record ChatScrollState(String chatId, String anchorId, double anchorOffset,
-                                   double offsetFromTop, boolean atBottom) { }
-
-    private ChatScrollState captureChatScroll() {
-        if (chatTimeline == null || chatHistory == null || chatHistory.getScene() == null) return null;
-        double available = chatTimeline.getLayoutBounds().getHeight()
-                - chatHistory.getViewportBounds().getHeight();
-        double offsetFromTop = Math.max(0, available) * chatHistory.getVvalue();
-        boolean atBottom = available - offsetFromTop <= 12;
-        if (available <= 0) return new ChatScrollState(lastChatId, "", 0, 0, true);
-        Node viewport = chatHistory.lookup(".viewport");
-        if (viewport == null) return new ChatScrollState(lastChatId, "", 0, offsetFromTop, atBottom);
-        Bounds visible = viewport.localToScene(viewport.getBoundsInLocal());
-        for (Node entry : chatTimeline.getChildren()) {
-            if (!(entry.getUserData() instanceof String id) || entry.getScene() == null) continue;
-            Bounds bounds = entry.localToScene(entry.getBoundsInLocal());
-            if (bounds.getMaxY() >= visible.getMinY() && bounds.getMinY() <= visible.getMaxY())
-                return new ChatScrollState(lastChatId, id, bounds.getMinY() - visible.getMinY(),
-                        offsetFromTop, atBottom);
-        }
-        return new ChatScrollState(lastChatId, "", 0, offsetFromTop, atBottom);
-    }
-
-    private void restoreChatScroll(ChatScrollState previous, ScrollPane history, VBox timeline) {
-        if (previous == null || history == null || timeline == null
-                || !previous.chatId().equals(lastChatId)) return;
-        double available = timeline.getLayoutBounds().getHeight()
-                - history.getViewportBounds().getHeight();
-        if (available <= 0) return;
-        if (previous.atBottom()) {
-            history.setVvalue(1);
-            return;
-        }
-        double offset = previous.offsetFromTop();
-        for (Node entry : timeline.getChildren()) {
-            if (!previous.anchorId().equals(entry.getUserData())) continue;
-            offset = entry.getBoundsInParent().getMinY() - previous.anchorOffset();
-            break;
-        }
-        history.setVvalue(Math.max(0, Math.min(1, offset / available)));
     }
 
     VBox sidebar() {

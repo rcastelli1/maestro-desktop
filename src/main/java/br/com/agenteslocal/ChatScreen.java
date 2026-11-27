@@ -69,26 +69,34 @@ import java.util.Set;
 abstract class ChatScreen extends ProjectsScreen {
     private static final double COLLAPSED_MESSAGE_HEIGHT = 220;
     private final Set<String> expandedMessages = new HashSet<>();
+    private BorderPane chatLayout;
+    private BorderPane chatCenter;
+    private TextField chatSearch;
 
     Node chat() {
         Project project = project();
         ChatThread chat = project.activeChat();
         Agent privateAgent = chat.isPrivate() ? project.agent(chat.privateAgentId) : null;
         String chatKey = project.id + ":" + chat.id;
-        BorderPane layout = new BorderPane();
-        layout.getStyleClass().add("chat-layout");
-
-        BorderPane center = new BorderPane();
-        center.getStyleClass().add("chat-center");
-        center.addEventFilter(KeyEvent.KEY_PRESSED, event -> pasteChatAttachment(project, event));
         boolean reuseHistory = project.id.equals(lastChatProjectId) && chat.id.equals(lastChatId)
-                && chatTimeline != null && chatHistory != null && chatHistory.getScene() != null
-                && chatHistory.getParent() instanceof BorderPane;
+                && chatLayout != null && root.getCenter() == chatLayout;
+        if (reuseHistory) {
+            chatHistory.preservePosition();
+        } else {
+            chatLayout = new BorderPane();
+            chatLayout.getStyleClass().add("chat-layout");
+            chatCenter = new BorderPane();
+            chatCenter.getStyleClass().add("chat-center");
+            chatCenter.addEventFilter(KeyEvent.KEY_PRESSED, event -> pasteChatAttachment(project, event));
+            chatLayout.setCenter(chatCenter);
+        }
+        BorderPane layout = chatLayout;
+        BorderPane center = chatCenter;
         VBox messages = reuseHistory ? chatTimeline : new VBox(18);
         if (!reuseHistory) messages.getStyleClass().add("messages");
-        boolean animateNew = reuseHistory;
-        if (reuseHistory) ((BorderPane) chatHistory.getParent()).setCenter(null);
-        renderChatTimeline(project, chat, messages, chat.messages, animateNew, true);
+        String searchText = reuseHistory ? chatSearch.getText() : "";
+        boolean searchOpen = reuseHistory && chatSearch.isVisible();
+        renderChatSearch(project, chat, messages, searchText, reuseHistory);
         lastChatId = chat.id;
         lastChatProjectId = project.id;
 
@@ -157,18 +165,16 @@ abstract class ChatScreen extends ProjectsScreen {
             });
             participants.getChildren().add(person);
         }
-        TextField search = field("", "Buscar na conversa");
+        TextField search = field(searchText, "Buscar na conversa");
+        chatSearch = search;
         search.getStyleClass().add("chat-search");
-        search.setVisible(false);
-        search.setManaged(false);
+        search.setVisible(searchOpen);
+        search.setManaged(searchOpen);
+        participants.setVisible(!searchOpen);
+        participants.setManaged(!searchOpen);
         search.textProperty().addListener((o, before, after) -> {
-            String query = after.trim().toLowerCase(Locale.ROOT);
-            List<ChatMessage> results = chat.messages.stream().filter(message -> query.isBlank()
-                    || message.text.toLowerCase(Locale.ROOT).contains(query)
-                    || message.sender.toLowerCase(Locale.ROOT).contains(query)).toList();
-            renderChatTimeline(project, chat, messages, results, false, query.isBlank());
-            if (!query.isBlank() && messages.getChildren().isEmpty())
-                messages.getChildren().add(label("Nenhuma mensagem encontrada.", "muted"));
+            chatHistory.cancelRestore();
+            renderChatSearch(project, chat, messages, after, false);
         });
         Button searchButton = new Button();
         searchButton.setGraphic(UiIcons.icon("search", 18));
@@ -194,15 +200,15 @@ abstract class ChatScreen extends ProjectsScreen {
         header.getStyleClass().add("chat-header");
         center.setTop(header);
 
-        ScrollPane history = reuseHistory ? chatHistory : scroll(messages);
-        if (!reuseHistory) history.getStyleClass().add("chat-history");
-        chatTimeline = messages;
-        chatHistory = history;
-        messages.setAlignment(Pos.BOTTOM_LEFT);
-        if (!reuseHistory) messages.minHeightProperty().bind(Bindings.createDoubleBinding(
-                () -> history.getViewportBounds().getHeight(), history.viewportBoundsProperty()));
-        history.setMinHeight(0);
-        center.setCenter(history);
+        if (!reuseHistory) {
+            ChatHistory history = new ChatHistory(messages);
+            chatTimeline = messages;
+            chatHistory = history;
+            messages.setAlignment(Pos.BOTTOM_LEFT);
+            messages.minHeightProperty().bind(Bindings.createDoubleBinding(
+                    () -> history.getViewportBounds().getHeight(), history.viewportBoundsProperty()));
+            center.setCenter(history);
+        }
 
         VBox composer = new VBox(7);
         composer.getStyleClass().add("composer-area");
@@ -287,7 +293,6 @@ abstract class ChatScreen extends ProjectsScreen {
             composer.getChildren().add(new StackPane(previews));
         }
         center.setBottom(composer);
-        layout.setCenter(center);
 
         VBox inspector = new VBox(9);
         inspector.getStyleClass().add("chat-inspector");
@@ -455,10 +460,11 @@ abstract class ChatScreen extends ProjectsScreen {
             drafts.put(chatKey, "");
             text = "";
         }
+        boolean followOwnMessage = chatHistory != null && chatHistory.isAtEnd();
         boolean sent = sendChat(project, chat, selectedChatAgent(project), text,
                 replyDrafts.get(chatKey), false, List.of(), false, null, false,
                 notes);
-        if (sent && chatHistory != null) chatHistory.setVvalue(1);
+        if (sent && followOwnMessage) chatHistory.goToEnd();
         if (converted && !sent) show("chat");
     }
 
@@ -744,6 +750,7 @@ abstract class ChatScreen extends ProjectsScreen {
             return key.equals(messageId) || key.startsWith(messageId + ":");
         }).findFirst().orElse(null);
         if (target == null) return;
+        chatHistory.cancelRestore();
         double viewport = chatHistory.getViewportBounds().getHeight();
         double available = chatTimeline.getLayoutBounds().getHeight() - viewport;
         if (available > 0) {
@@ -835,10 +842,23 @@ abstract class ChatScreen extends ProjectsScreen {
                 agent.color, agent.eyeColor, agentWorking(agent), agent.animations);
     }
 
-    void renderChatTimeline(Project project, ChatThread chat, VBox container, List<ChatMessage> entries,
+    private void renderChatSearch(Project project, ChatThread chat, VBox messages, String text, boolean animateNew) {
+        String query = text.trim().toLowerCase(Locale.ROOT);
+        if (query.isBlank()) {
+            renderChatTimeline(project, chat, messages, chat.messages, animateNew, true);
+            return;
+        }
+        List<ChatMessage> results = chat.messages.stream().filter(message ->
+                message.text.toLowerCase(Locale.ROOT).contains(query)
+                        || message.sender.toLowerCase(Locale.ROOT).contains(query)).toList();
+        renderChatTimeline(project, chat, messages, results, false, false);
+        if (messages.getChildren().isEmpty()) messages.getChildren().add(label("Nenhuma mensagem encontrada.", "muted"));
+    }
+
+    private void renderChatTimeline(Project project, ChatThread chat, VBox container, List<ChatMessage> entries,
                                     boolean animateNew, boolean showTyping) {
         stopChatAnimations();
-        container.getChildren().clear();
+        List<Node> rows = new ArrayList<>();
         for (int index = 0; index < entries.size();) {
             ChatMessage message = entries.get(index);
             if ("progress".equals(message.kind)) {
@@ -859,7 +879,7 @@ abstract class ChatScreen extends ProjectsScreen {
                 if (note != null) {
                     Node entry = progressBubble(project, chat, group, note);
                     decorateChatEntry(entry, project, chat, note);
-                    addChatEntry(container, entry, note.id, animateNew);
+                    addChatEntry(rows, entry, note.id, note.id, animateNew);
                 }
             } else {
                 String visualKey = message.id;
@@ -870,7 +890,7 @@ abstract class ChatScreen extends ProjectsScreen {
                 }
                 Node entry = chatMessage(project, chat, message);
                 decorateChatEntry(entry, project, chat, message);
-                addChatEntry(container, entry, visualKey, animateNew);
+                addChatEntry(rows, entry, message.id, visualKey, animateNew);
                 index++;
             }
         }
@@ -880,8 +900,9 @@ abstract class ChatScreen extends ProjectsScreen {
                 Task task = project.tasks.get(index);
                 if (!chat.id.equals(task.chatId) || !"Em andamento".equals(task.status)) continue;
                 if (chat.isCodex()) {
-                    addChatEntry(container, row(9, UiIcons.icon("terminal", 18),
-                            label("Codex trabalhando...", "muted")), "typing:" + task.id, animateNew);
+                    String typingId = "typing:" + task.id;
+                    addChatEntry(rows, row(9, UiIcons.icon("terminal", 18),
+                            label("Codex trabalhando...", "muted")), typingId, typingId, animateNew);
                     visible++;
                     continue;
                 }
@@ -892,11 +913,13 @@ abstract class ChatScreen extends ProjectsScreen {
                 boolean awaiting = project.approvals.stream().anyMatch(approval -> task.id.equals(approval.taskId)
                         && "Pendente".equals(approval.status));
                 if (!hasNote && !awaiting) {
-                    addChatEntry(container, typingIndicator(agent), "typing:" + task.id, animateNew);
+                    String typingId = "typing:" + task.id;
+                    addChatEntry(rows, typingIndicator(agent), typingId, typingId, animateNew);
                     visible++;
                 }
             }
         }
+        container.getChildren().setAll(rows);
     }
 
     boolean isProgressNote(ChatMessage message) {
@@ -963,10 +986,10 @@ abstract class ChatScreen extends ProjectsScreen {
         return line;
     }
 
-    void addChatEntry(VBox container, Node node, String id, boolean animateNew) {
+    private void addChatEntry(List<Node> rows, Node node, String id, String visualKey, boolean animateNew) {
         node.setUserData(id);
-        container.getChildren().add(node);
-        boolean firstAppearance = shownChatMessages.add(id);
+        rows.add(node);
+        boolean firstAppearance = shownChatMessages.add(visualKey);
         if (animateNew && firstAppearance && !data.reduceAnimations) {
             node.setOpacity(0);
             node.setTranslateY(12);
