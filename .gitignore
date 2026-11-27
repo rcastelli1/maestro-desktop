@@ -18,10 +18,14 @@ target/
 firebase/firestore.rules
 firebase/firestore.local.rules
 **/firebaseConfig.local.ts
+**/firebase-config.local.ts
 **/google-services.json
 **/*service-account*.json
 **/*adminsdk*.json
 **/firebase-remote.json
+**/firebase-remote.dpapi
+**/calendar-accounts.dpapi
+**/oauth/atlassian-mcp/
 **/push-devices.json
 **/mobile-access-token
 **/workspace.json
