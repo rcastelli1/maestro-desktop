@@ -1,6 +1,7 @@
 package br.com.agenteslocal.mobile;
 
 import com.google.gson.Gson;
+import com.sun.jna.Platform;
 import com.sun.jna.platform.win32.Crypt32Util;
 
 import java.io.IOException;
@@ -30,6 +31,9 @@ public final class FirebaseRemoteSettings {
     }
 
     public static FirebaseRemoteSettings load(Path home) throws IOException {
+        if (!Platform.isWindows()) {
+            throw new IOException("O acesso remoto via Firebase requer o armazenamento de credenciais do Windows.");
+        }
         Files.createDirectories(home);
         FirebaseRemoteSettings settings = new FirebaseRemoteSettings(home);
         boolean encrypted = Files.isRegularFile(settings.file);

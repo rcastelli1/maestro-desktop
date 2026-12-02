@@ -244,7 +244,9 @@ abstract class ModelsScreen extends IntegrationsScreen {
             usageLastFetchedAt = 0;
         }
         long now = System.currentTimeMillis();
-        if (!force && now - usageLastFetchedAt < 120_000) return;
+        long reset = data.codexQueueQuota.resetsAt();
+        boolean justRenewed = data.codexQueueQuota.blocked() && reset > usageLastFetchedAt && now >= reset;
+        if (!force && !justRenewed && now - usageLastFetchedAt < data.codexQueueQuota.pollInterval(now)) return;
         usageLoading = true;
         usageLastFetchedAt = now;
         scheduleWorker.submit(() -> {
@@ -256,9 +258,15 @@ abstract class ModelsScreen extends IntegrationsScreen {
             String failure = error;
             Platform.runLater(() -> {
                 usageLoading = false;
+                if (now != usageLastFetchedAt) {
+                    refreshUsage(executable, true);
+                    return;
+                }
                 if (result != null) usageSnapshot = result;
                 usageError = failure;
-                if (screen.equals("models")) show("models");
+                boolean quotaChanged = observeQueueUsage(result, now, System.currentTimeMillis());
+                if (screen.equals("models")) show(screen);
+                else if (quotaChanged && ("chat".equals(screen) || "files".equals(screen))) refreshVisibleChat();
                 else if (screen.equals("chat") && chatUsageHost != null)
                     chatUsageHost.getChildren().setAll(planUsageCard(executable));
             });
@@ -333,6 +341,11 @@ abstract class ModelsScreen extends IntegrationsScreen {
             String failure = error;
             Platform.runLater(() -> {
                 resetApplying = false;
+                if ("reset".equals(result) || "alreadyRedeemed".equals(result)) {
+                    data.codexQueueQuota.resetRedeemed();
+                    usageLastFetchedAt = 0;
+                    save();
+                }
                 if (!failure.isBlank()) alert("Reset do Codex", failure);
                 else alert("Reset do Codex", switch (result) {
                     case "reset", "alreadyRedeemed" -> "Reset aplicado. Seus limites serão atualizados.";

@@ -1,16 +1,16 @@
 package br.com.agenteslocal;
 
+import br.com.agenteslocal.codex.CodexQueueQuota;
 import br.com.agenteslocal.model.WorkspaceData;
 import br.com.agenteslocal.model.WorkspaceData.ChatMessage;
 import br.com.agenteslocal.model.WorkspaceData.Project;
-import javafx.animation.PauseTransition;
+import br.com.agenteslocal.model.WorkspaceData.Task;
 import javafx.application.Platform;
 import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.TextArea;
 import javafx.scene.layout.BorderPane;
 import javafx.stage.Stage;
-import javafx.util.Duration;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -53,15 +53,13 @@ public final class ChatScrollCheck {
         stage.setScene(scene);
         stage.show();
         app.show("chat");
-        PauseTransition settle = new PauseTransition(Duration.millis(300));
-        settle.setOnFinished(event -> {
+        afterLayout(scene, () -> {
             try {
                 checkUpdates(stage, finished, failure, app, project);
             } catch (Throwable error) {
                 finish(stage, finished, failure, error);
             }
         });
-        settle.play();
     }
 
     private static void checkUpdates(Stage stage, CountDownLatch finished, AtomicReference<Throwable> failure,
@@ -74,77 +72,97 @@ public final class ChatScrollCheck {
         composer.requestFocus();
         composer.positionCaret(5);
         app.root.layout();
-        app.chatHistory.setVvalue(.56);
         Node viewport = app.chatHistory.lookup(".viewport");
+        double maximum = app.chatTimeline.getHeight() - viewport.getLayoutBounds().getHeight();
+        app.chatHistory.scrollTo(maximum * .56);
         Node anchor = app.chatTimeline.getChildren().stream()
                 .filter(node -> relativeY(node, viewport) >= 0).findFirst().orElseThrow();
         String anchorId = (String) anchor.getUserData();
         double expected = relativeY(anchor, viewport);
-        var originalHistory = app.chatHistory;
+        Task queued = new Task();
+        queued.title = "Uma tarefa na fila";
+        queued.chatId = chat.id;
+        queued.agentId = agent.id;
+        ChatHistory originalHistory = app.chatHistory;
+        Runnable batch = new Runnable() {
+            private int step;
 
-        for (int index = 0; index < 8; index++) {
-            int step = index;
-            PauseTransition update = new PauseTransition(Duration.millis(35 + 55 * index));
-            update.setOnFinished(event -> {
-                if (finished.getCount() == 0) return;
+            @Override public void run() {
                 try {
-                    ChatMessage note = ChatMessage.of("progress", agent.id, agent.name,
-                            "Atualização " + step + "\n" + "Texto de progresso da tarefa.\n".repeat(25));
-                    note.progressType = "note";
-                    note.taskId = "in-progress";
-                    chat.messages.add(note);
+                    for (int index = 0; index < 3; index++) {
+                        ChatMessage note = ChatMessage.of("progress", agent.id, agent.name,
+                                "Atualização " + step + "\n" + "Texto de progresso da tarefa.\n".repeat(25));
+                        note.progressType = "note";
+                        note.taskId = "in-progress";
+                        chat.messages.add(note);
+                        app.refreshVisibleChat();
+                    }
+                    if (step == 1) project.tasks.add(queued);
+                    if (step == 2) app.data.codexQueueQuota.holdAfterFailure(System.currentTimeMillis(), 0);
                     if (step == 3) chat.messages.removeFirst();
-                    app.show("chat");
-                    PauseTransition verify = new PauseTransition(Duration.millis(34));
-                    verify.setOnFinished(ignored -> {
-                        if (finished.getCount() == 0) return;
+                    if (step == 4) {
+                        project.tasks.remove(queued);
+                        app.data.codexQueueQuota = new CodexQueueQuota();
+                    }
+                    afterLayout(stage.getScene(), () -> {
                         try {
                             if (app.chatHistory != originalHistory) throw new AssertionError("Viewport replaced");
                             Node current = app.chatTimeline.getChildren().stream()
                                     .filter(node -> anchorId.equals(node.getUserData())).findFirst().orElseThrow();
+                            if (current != anchor) throw new AssertionError("An unchanged visible message was recreated");
                             double actual = relativeY(current, app.chatHistory.lookup(".viewport"));
                             if (Math.abs(expected - actual) > 2)
                                 throw new AssertionError("Step " + step + ": expected " + expected + ", found " + actual);
-                            if (step == 7) {
-                                TextArea currentComposer = (TextArea) app.root.lookup(".chat-input");
-                                if (!currentComposer.isFocused() || currentComposer.getCaretPosition() != 5
-                                        || !"Rascunho em edição".equals(currentComposer.getText())) {
-                                    throw new AssertionError("Refresh changed the composer draft, focus, or caret");
-                                }
-                                checkReplyAtEnd(stage, finished, failure, app, project);
+                            if (app.root.lookup(".chat-input") != composer || !composer.isFocused()
+                                    || composer.getCaretPosition() != 5 || !"Rascunho em edição".equals(composer.getText())) {
+                                throw new AssertionError("Refresh changed the composer draft, focus, or caret");
                             }
+                            if (++step < 8) run();
+                            else checkReplyAtEnd(stage, finished, failure, app, project);
                         } catch (Throwable error) {
                             finish(stage, finished, failure, error);
                         }
                     });
-                    verify.play();
                 } catch (Throwable error) {
                     finish(stage, finished, failure, error);
                 }
-            });
-            update.play();
-        }
+            }
+        };
+        batch.run();
     }
 
     private static void checkReplyAtEnd(Stage stage, CountDownLatch finished, AtomicReference<Throwable> failure,
                                         AgentManagerApp app, Project project) {
         app.chatHistory.goToEnd();
-        PauseTransition settle = new PauseTransition(Duration.millis(100));
-        settle.setOnFinished(event -> {
+        afterLayout(stage.getScene(), () -> {
             try {
                 var chat = project.activeChat();
                 var agent = project.agents.getFirst();
                 chat.messages.add(ChatMessage.of("agent", agent.id, agent.name, "Resposta final do agente"));
-                app.show("chat");
-                PauseTransition verify = new PauseTransition(Duration.millis(100));
-                verify.setOnFinished(ignored -> finish(stage, finished, failure, app.chatHistory.isAtEnd()
+                app.refreshVisibleChat();
+                afterLayout(stage.getScene(), () -> finish(stage, finished, failure, app.chatHistory.isAtEnd()
                         ? new AssertionError("An incoming reply moved the reader down") : null));
-                verify.play();
             } catch (Throwable error) {
                 finish(stage, finished, failure, error);
             }
         });
-        settle.play();
+    }
+
+    private static void afterLayout(Scene scene, Runnable check) {
+        Runnable listener = new Runnable() {
+            private int pulses = 3;
+
+            @Override public void run() {
+                if (--pulses > 0) {
+                    Platform.requestNextPulse();
+                    return;
+                }
+                scene.removePostLayoutPulseListener(this);
+                Platform.runLater(check);
+            }
+        };
+        scene.addPostLayoutPulseListener(listener);
+        Platform.requestNextPulse();
     }
 
     private static double relativeY(Node row, Node viewport) {

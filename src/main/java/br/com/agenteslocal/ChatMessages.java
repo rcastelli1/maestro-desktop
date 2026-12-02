@@ -311,11 +311,15 @@ abstract class ChatMessages extends ChatScreen {
     }
 
     void attachFiles(Project project) {
+        attachFiles(project, project.activeChat());
+    }
+
+    void attachFiles(Project project, ChatThread chat) {
         FileChooser chooser = new FileChooser();
         chooser.setTitle("Anexar arquivos à mensagem");
         List<java.io.File> selected = chooser.showOpenMultipleDialog(stage);
         if (selected == null || selected.isEmpty()) return;
-        String chatKey = project.id + ":" + project.activeChat().id;
+        String chatKey = project.id + ":" + chat.id;
         List<String> files = pendingAttachments.computeIfAbsent(chatKey, ignored -> new ArrayList<>());
         for (java.io.File source : selected) {
             try {
@@ -324,13 +328,17 @@ abstract class ChatMessages extends ChatScreen {
                 alert("Anexo", "Não foi possível anexar " + source.getName() + ": " + e.getMessage());
             }
         }
-        show("chat");
+        refreshConversationComposer(project, chat);
     }
 
     void pasteChatAttachment(Project project, KeyEvent event) {
+        pasteChatAttachment(project, project.activeChat(), event);
+    }
+
+    void pasteChatAttachment(Project project, ChatThread chat, KeyEvent event) {
         if (event.getCode() != KeyCode.V || !event.isShortcutDown()) return;
         Clipboard clipboard = Clipboard.getSystemClipboard();
-        String chatKey = project.id + ":" + project.activeChat().id;
+        String chatKey = project.id + ":" + chat.id;
         if (clipboard.hasImage()) {
             event.consume();
             try {
@@ -351,7 +359,7 @@ abstract class ChatMessages extends ChatScreen {
                         DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss")) + ".png";
                 Path stored = repository.storeAttachment(project.id, filename, output.toByteArray());
                 pendingAttachments.computeIfAbsent(chatKey, ignored -> new ArrayList<>()).add(stored.toString());
-                show("chat");
+                refreshConversationComposer(project, chat);
             } catch (IOException | RuntimeException error) {
                 alert("Colar imagem", "Não foi possível anexar a imagem: " + error.getMessage());
             }
@@ -365,7 +373,7 @@ abstract class ChatMessages extends ChatScreen {
                     alert("Colar arquivo", "Não foi possível anexar " + source.getName() + ": " + error.getMessage());
                 }
             }
-            show("chat");
+            refreshConversationComposer(project, chat);
         }
     }
 
@@ -389,7 +397,7 @@ abstract class ChatMessages extends ChatScreen {
                     pending ? 90 : 300, true, true);
             if (!image.isError()) {
                 ImageView thumbnail = new ImageView(image);
-                thumbnail.setFitWidth(pending ? 120 : 460);
+                thumbnail.setFitWidth(pending ? 120 : "files".equals(screen) ? 170 : 460);
                 thumbnail.setFitHeight(pending ? 90 : 300);
                 thumbnail.setPreserveRatio(true);
                 Button open = new Button();
@@ -427,7 +435,8 @@ abstract class ChatMessages extends ChatScreen {
                 } catch (IOException error) {
                     alert("Anexo", "Não foi possível remover o arquivo: " + error.getMessage());
                 }
-                show("chat");
+                ChatThread chat = project.chat(chatKey.substring(project.id.length() + 1));
+                if (chat != null) refreshConversationComposer(project, chat);
             });
             footer.getChildren().addAll(grow(), remove);
         }

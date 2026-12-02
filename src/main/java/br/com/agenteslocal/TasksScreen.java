@@ -404,10 +404,10 @@ abstract class TasksScreen extends AgentsScreen {
             }
             if (direct && startNext) startNextCodexTask(project, chat);
             save();
-            if (project() != null && project().id.equals(project.id)) show(screen);
+            if (project() != null && project().id.equals(project.id)) refreshTaskScreen();
         };
         save();
-        show(screen);
+        refreshTaskScreen();
         if (currentRun == null) finish.run();
         else currentRun.whenComplete((ignored, error) -> Platform.runLater(finish));
     }
@@ -420,7 +420,7 @@ abstract class TasksScreen extends AgentsScreen {
         }
         startNextQueuedTask(project, agent);
         save();
-        show(screen);
+        refreshTaskScreen();
     }
 
     Node taskActivityRow(Project project, ChatMessage message) {

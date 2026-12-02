@@ -4,6 +4,8 @@ import br.com.agenteslocal.board.BoardAgentActions;
 import br.com.agenteslocal.chat.ChatMentions;
 import br.com.agenteslocal.chat.ChatRecipientSelector;
 import br.com.agenteslocal.chat.QueuedMessages;
+import br.com.agenteslocal.codex.CodexContinuation;
+import br.com.agenteslocal.codex.CodexService;
 import br.com.agenteslocal.codex.CodexUsageService;
 import br.com.agenteslocal.codex.AgentHandoff;
 import br.com.agenteslocal.model.WorkspaceData;
@@ -88,7 +90,7 @@ abstract class ChatExecution extends ChatMessages {
 
     boolean editQueuedMessage(Project project, Task task, String text) {
         ChatMessage message = QueuedMessages.userMessage(project, task);
-        if (!QueuedMessages.pending(task) || message == null || text == null || text.length() > 20_000
+        if (!QueuedMessages.pending(task) || task.resumeAfterQuota || message == null || text == null || text.length() > 20_000
                 || (text.isBlank() && message.attachments.isEmpty())) return false;
         ChatThread chat = project.chat(task.chatId);
         if (chat == null) return false;
@@ -104,7 +106,16 @@ abstract class ChatExecution extends ChatMessages {
     boolean deleteQueuedMessage(Project project, Task task) {
         ChatMessage message = QueuedMessages.userMessage(project, task);
         ChatThread chat = project.chat(task.chatId);
-        if (!QueuedMessages.pending(task) || message == null || chat == null) return false;
+        if (!QueuedMessages.pending(task) || chat == null) return false;
+        if (task.resumeAfterQuota) {
+            task.status = "Cancelada";
+            task.updatedAt = WorkspaceData.now();
+            chat.messages.add(ChatMessage.of("system", "", "Sistema", "Retomada automática cancelada para: " + task.title));
+            save();
+            if (data.activeProjectId.equals(project.id) && screen.equals("chat")) show("chat");
+            return true;
+        }
+        if (message == null) return false;
         project.tasks.remove(task);
         chat.messages.removeIf(item -> item == message || ("system".equals(item.kind)
                 && task.id.equals(item.taskId)));
@@ -128,7 +139,7 @@ abstract class ChatExecution extends ChatMessages {
 
     void editQueuedDialog(Project project, Task task) {
         ChatMessage message = QueuedMessages.userMessage(project, task);
-        if (message == null || !QueuedMessages.pending(task)) return;
+        if (message == null || !QueuedMessages.pending(task) || task.resumeAfterQuota) return;
         Dialog<ButtonType> modal = dialog("Editar mensagem na fila");
         TextArea text = area(message.text, "Mensagem para o agente", 5);
         VBox content = new VBox(10, label("O destinatário e os anexos permanecem os mesmos.", "muted"), text);
@@ -340,7 +351,7 @@ abstract class ChatExecution extends ChatMessages {
 
     void processScheduledMessages() {
         long now = System.currentTimeMillis();
-        if (screen.equals("chat")) refreshUsage(codexService.executable(), false);
+        if (screen.equals("chat") || data.codexQueueQuota.blocked()) refreshUsage(codexService.executable(), false);
         boolean needsUsage = false;
         for (Project project : data.projects) {
             for (ScheduledMessage entry : new ArrayList<>(project.scheduledMessages)) {
@@ -453,6 +464,14 @@ abstract class ChatExecution extends ChatMessages {
                              ChatMessage replyTo, boolean mobile, List<String> mobileAttachments,
                              boolean fixedRecipient, QuoteSelection quoteOverride, boolean preserveComposer,
                              List<ChatAnnotation> annotations) {
+        return sendChat(project, chat, selected, rawText, replyTo, mobile, mobileAttachments, fixedRecipient,
+                quoteOverride, preserveComposer, annotations, false);
+    }
+
+    @Override boolean sendChat(Project project, ChatThread chat, Agent selected, String rawText,
+                              ChatMessage replyTo, boolean mobile, List<String> mobileAttachments,
+                              boolean fixedRecipient, QuoteSelection quoteOverride, boolean preserveComposer,
+                              List<ChatAnnotation> annotations, boolean docked) {
         String text = rawText.trim();
         String chatKey = project.id + ":" + chat.id;
         List<String> files = new ArrayList<>(preserveComposer ? List.<String>of() : mobile ? mobileAttachments
@@ -468,7 +487,7 @@ abstract class ChatExecution extends ChatMessages {
         }
         if (chat.isCodex())
             return sendCodexChat(project, chat, text, replyTo, files, mobile, quoteOverride, preserveComposer,
-                    annotations);
+                    annotations, docked);
         Agent recipient = ChatRecipientSelector.resolve(project, chat, selected, text,
                 fixedRecipient, annotations);
         if (recipient == null) {
@@ -476,7 +495,7 @@ abstract class ChatExecution extends ChatMessages {
                     : "Crie um agente para receber a mensagem.");
             return false;
         }
-        if (!mobile) project.activeChatId = chat.id;
+        if (!mobile && !docked) project.activeChatId = chat.id;
         ChatMessage user = ChatMessage.of("user", recipient.id, "Você → " + recipient.name, text);
         if (replyTo != null) {
             user.replyToMessageId = replyTo.id;
@@ -519,7 +538,7 @@ abstract class ChatExecution extends ChatMessages {
                     "A nova tarefa de " + recipient.name + " ficou na fila pausada. Retome pela tela Tarefas.");
             notice.taskId = task.id;
             chat.messages.add(notice);
-        } else if (!"disponível".equals(recipient.status)
+        } else if (data.codexQueueQuota.blocked() || !"disponível".equals(recipient.status)
                 || project.tasks.stream().anyMatch(item -> item != task && recipientId.equals(item.agentId)
                 && QueuedMessages.pending(item))) {
             task.status = "Na fila";
@@ -543,16 +562,15 @@ abstract class ChatExecution extends ChatMessages {
             startTask(project, recipient, task, files);
         }
         save();
-        if (!mobile || (screen.equals("chat") && data.activeProjectId.equals(project.id)
-                && project.activeChatId.equals(chat.id))) show("chat");
+        refreshAfterSend(project, chat, mobile, docked);
         return true;
     }
 
     private boolean sendCodexChat(Project project, ChatThread chat, String text, ChatMessage replyTo,
                                   List<String> files, boolean mobile, QuoteSelection quoteOverride,
-                                  boolean preserveComposer, List<ChatAnnotation> annotations) {
+                                  boolean preserveComposer, List<ChatAnnotation> annotations, boolean docked) {
         String chatKey = project.id + ":" + chat.id;
-        project.activeChatId = mobile ? project.activeChatId : chat.id;
+        if (!mobile && !docked) project.activeChatId = chat.id;
         ChatMessage user = ChatMessage.of("user", ChatThread.CODEX_ID, "Você → Codex", text);
         if (replyTo != null) {
             user.replyToMessageId = replyTo.id;
@@ -594,22 +612,30 @@ abstract class ChatExecution extends ChatMessages {
             startNextCodexTask(project, chat);
         } else dispatchCodexTask(project, chat, task);
         save();
-        if (!mobile || (screen.equals("chat") && data.activeProjectId.equals(project.id)
-                && project.activeChatId.equals(chat.id))) show("chat");
+        refreshAfterSend(project, chat, mobile, docked);
         return true;
     }
 
+    private void refreshAfterSend(Project project, ChatThread chat, boolean mobile, boolean docked) {
+        if (docked || (mobile && "files".equals(screen) && data.activeProjectId.equals(project.id))) {
+            refreshVisibleChat();
+        } else if (!mobile || ("chat".equals(screen) && data.activeProjectId.equals(project.id)
+                && project.activeChatId.equals(chat.id))) {
+            show("chat");
+        }
+    }
+
     void startNextCodexTask(Project project, ChatThread chat) {
-        if (project.tasks.stream().anyMatch(item -> chat.id.equals(item.chatId)
+        if (data.codexQueueQuota.blocked() || project.tasks.stream().anyMatch(item -> chat.id.equals(item.chatId)
                 && ChatThread.CODEX_ID.equals(item.agentId)
                 && List.of("Em andamento", "Interrompendo", "Pausada", "Aguardando aprovação")
                 .contains(item.status))) return;
-        project.tasks.stream().filter(item -> chat.id.equals(item.chatId)
-                && ChatThread.CODEX_ID.equals(item.agentId) && "Na fila".equals(item.status))
-                .findFirst().ifPresent(task -> dispatchCodexTask(project, chat, task));
+        Task task = QueuedMessages.next(project, ChatThread.CODEX_ID, chat.id);
+        if (task != null && !taskRuns.containsKey(task.id)) dispatchCodexTask(project, chat, task);
     }
 
     private void dispatchCodexTask(Project project, ChatThread chat, Task task) {
+        if (parkWhileQuotaBlocked(task)) return;
         if (chat.codexCanEditFiles && "aprovar".equals(project.writePolicy)
                 && project.approvals.stream().noneMatch(item -> task.id.equals(item.taskId)
                 && ChatThread.CODEX_ID.equals(item.agentId) && "Aprovado".equals(item.status))) {
@@ -630,22 +656,24 @@ abstract class ChatExecution extends ChatMessages {
     }
 
     private void startCodexTask(Project project, ChatThread chat, Task task) {
-        task.status = "Em andamento";
-        task.progress = 10;
-        task.updatedAt = WorkspaceData.now();
+        if (parkWhileQuotaBlocked(task)) return;
+        beginCodexAttempt(chat, task);
         Agent codex = Agent.template("Codex", "Assistente direto do projeto", "", "#a3a3a1",
                 chat.codexCanEditFiles && !"bloquear".equals(project.writePolicy));
         String knowledge = knowledgeService.retrieve(project, task.prompt, ChatThread.CODEX_ID);
         String context = sharedProjectContext.build(project, chat, task)
                 + (chat.codexMayReadOtherChats ? "\n"
                 + codexConversationContext.build(project, chat, task.prompt) : "");
+        String sessionId = task.resumeAfterQuota ? task.quotaSessionId : chat.codexSessionId;
+        String checkpoint = task.resumeAfterQuota ? CodexContinuation.checkpoint(chat, task) : "";
         CompletableFuture<Void> run = CompletableFuture.runAsync(() -> codexService.run(project, codex, task,
-                knowledge, context, new ArrayList<>(task.attachments), chat.codexSessionId,
+                knowledge, context, new ArrayList<>(task.attachments), sessionId, checkpoint,
                 update -> Platform.runLater(() -> {
                     if (!"Em andamento".equals(task.status)) return;
                     switch (update.kind()) {
                         case "session" -> {
                             if (!update.sessionId().isBlank()) chat.codexSessionId = update.sessionId();
+                            recordContinuationSession(task, update);
                         }
                         case "activity", "note", "progress", "status" -> {
                             task.progress = Math.max(task.progress, 25);
@@ -659,6 +687,7 @@ abstract class ChatExecution extends ChatMessages {
                         }
                         case "complete" -> {
                             task.status = "Concluída";
+                            task.resumeAfterQuota = false;
                             task.progress = 100;
                             ChatMessage answer = ChatMessage.of("agent", ChatThread.CODEX_ID, "Codex", update.text());
                             answer.taskId = task.id;
@@ -671,22 +700,29 @@ abstract class ChatExecution extends ChatMessages {
                             chat.messages.add(ChatMessage.of("error", ChatThread.CODEX_ID, "Codex", update.text()));
                             startNextCodexTask(project, chat);
                         }
+                        case "quota" -> waitForQuotaRenewal(chat, task, update);
                         default -> { }
                     }
                     task.updatedAt = WorkspaceData.now();
                     save();
-                    if (project() != null && project().id.equals(project.id) && screen.equals("chat")) show("chat");
+                    Project current = project();
+                    if (current != null && chatViewVisible()
+                            && ("quota".equals(update.kind()) || current.id.equals(project.id))) refreshVisibleChat();
                 })), workers);
         taskRuns.put(task.id, run);
         run.whenComplete((ignored, failure) -> Platform.runLater(() -> {
             taskRuns.remove(task.id, run);
+            if (task.resumeAfterQuota && "Na fila".equals(task.status) && !data.codexQueueQuota.blocked()) {
+                resumeQueuedTasks();
+                return;
+            }
             if (failure != null && "Em andamento".equals(task.status)) {
                 task.status = "Falhou";
                 chat.messages.add(ChatMessage.of("error", ChatThread.CODEX_ID, "Codex",
                         "Falha inesperada: " + failure.getMessage()));
                 startNextCodexTask(project, chat);
                 save();
-                if (project() != null && project().id.equals(project.id) && screen.equals("chat")) show("chat");
+                if (project() != null && project().id.equals(project.id) && chatViewVisible()) refreshVisibleChat();
             }
         }));
     }
@@ -784,6 +820,7 @@ abstract class ChatExecution extends ChatMessages {
                     "A fila de " + agent.name + " está pausada. Retome pela tela Tarefas quando quiser."));
             return;
         }
+        if (parkWhileQuotaBlocked(task)) return;
         if (!"disponível".equals(agent.status)) {
             task.status = "Na fila";
             chat.messages.add(ChatMessage.of("system", "", "Sistema",
@@ -811,10 +848,11 @@ abstract class ChatExecution extends ChatMessages {
     }
 
     void startNextQueuedTask(Project project, Agent agent) {
-        if (!"disponível".equals(agent.status) || hasPausedQueue(project, agent)) return;
-        project.tasks.stream().filter(task -> agent.id.equals(task.agentId)
-                && "Na fila".equals(task.status)).findFirst()
-                .ifPresent(task -> dispatchDelegatedTask(project, agent, task));
+        if (data.codexQueueQuota.blocked() || !"disponível".equals(agent.status) || hasPausedQueue(project, agent)
+                || project.tasks.stream().anyMatch(task -> agent.id.equals(task.agentId) && task.resumeAfterQuota
+                        && "Aguardando aprovação".equals(task.status))) return;
+        Task task = QueuedMessages.next(project, agent.id, "");
+        if (task != null && !taskRuns.containsKey(task.id)) dispatchDelegatedTask(project, agent, task);
     }
 
     boolean hasPausedQueue(Project project, Agent agent) {
@@ -822,20 +860,71 @@ abstract class ChatExecution extends ChatMessages {
                 && "Pausada".equals(task.status));
     }
 
+    boolean observeQueueUsage(CodexUsageService.UsageSnapshot snapshot, long requestedAt, long now) {
+        boolean wasBlocked = data.codexQueueQuota.blocked();
+        if (!data.codexQueueQuota.observe(snapshot, requestedAt, now)) return false;
+        save();
+        if (wasBlocked && !data.codexQueueQuota.blocked()) resumeQueuedTasks();
+        return true;
+    }
+
+    private boolean parkWhileQuotaBlocked(Task task) {
+        if (!data.codexQueueQuota.blocked()) return false;
+        task.status = "Na fila";
+        task.updatedAt = WorkspaceData.now();
+        return true;
+    }
+
+    private void waitForQuotaRenewal(ChatThread chat, Task task, CodexService.Event event) {
+        boolean firstHold = data.codexQueueQuota.holdAfterFailure(System.currentTimeMillis(), event.quotaResetAt());
+        task.status = "Na fila";
+        task.resumeAfterQuota = true;
+        // A failed new session must not point to an unrelated, older turn.
+        task.quotaSessionId = event.sessionId();
+        ChatMessage notice = ChatMessage.of("system", "", "Sistema",
+                "A tarefa foi interrompida pelo limite do Codex e será retomada quando ele renovar.");
+        notice.taskId = task.id;
+        chat.messages.add(notice);
+        if (firstHold) refreshUsage(codexService.executable(), true);
+    }
+
+    private void beginCodexAttempt(ChatThread chat, Task task) {
+        task.status = "Em andamento";
+        task.progress = task.resumeAfterQuota ? Math.max(10, task.progress) : 10;
+        task.updatedAt = WorkspaceData.now();
+        if (!task.resumeAfterQuota) return;
+        ChatMessage notice = ChatMessage.of("system", "", "Sistema", "Retomando a tarefa: " + task.title);
+        notice.taskId = task.id;
+        chat.messages.add(notice);
+    }
+
+    private void recordContinuationSession(Task task, CodexService.Event event) {
+        if (task.resumeAfterQuota && !event.sessionId().isBlank()) task.quotaSessionId = event.sessionId();
+    }
+
     void resumeQueuedTasks() {
+        if (data.codexQueueQuota.blocked()) return;
         boolean resumed = false;
         for (Project project : data.projects) {
             if (project.folder.isBlank() || !Files.isDirectory(Path.of(project.folder))) continue;
             for (Agent agent : project.agents) {
-                if (hasPausedQueue(project, agent)) continue;
-                Task queued = project.tasks.stream().filter(task -> agent.id.equals(task.agentId)
-                        && "Na fila".equals(task.status)).findFirst().orElse(null);
-                if (queued == null || !"disponível".equals(agent.status)) continue;
-                dispatchDelegatedTask(project, agent, queued);
-                resumed = true;
+                Task queued = QueuedMessages.next(project, agent.id, "");
+                if (queued == null) continue;
+                startNextQueuedTask(project, agent);
+                resumed |= !"Na fila".equals(queued.status);
+            }
+            for (ChatThread chat : project.chats) {
+                if (!chat.isCodex()) continue;
+                Task queued = QueuedMessages.next(project, ChatThread.CODEX_ID, chat.id);
+                if (queued == null) continue;
+                startNextCodexTask(project, chat);
+                resumed |= !"Na fila".equals(queued.status);
             }
         }
-        if (resumed) { save(); show(screen); }
+        if (resumed) {
+            save();
+            refreshTaskScreen();
+        }
     }
 
     void approve(Project project, Approval approval) {
@@ -845,7 +934,7 @@ abstract class ChatExecution extends ChatMessages {
         if (task != null && ChatThread.CODEX_ID.equals(approval.agentId)) {
             startCodexTask(project, project.chatFor(task), task);
             save();
-            show(screen);
+            refreshTaskScreen();
             return;
         }
         Agent agent = project.agent(approval.agentId);
@@ -866,7 +955,7 @@ abstract class ChatExecution extends ChatMessages {
             }
         }
         save();
-        show(screen);
+        refreshTaskScreen();
     }
 
     void reject(Project project, Approval approval) {
@@ -881,7 +970,7 @@ abstract class ChatExecution extends ChatMessages {
         else if (task != null && ChatThread.CODEX_ID.equals(approval.agentId))
             startNextCodexTask(project, project.chatFor(task));
         save();
-        show(screen);
+        refreshTaskScreen();
     }
 
 
@@ -957,7 +1046,7 @@ abstract class ChatExecution extends ChatMessages {
             waiting.updatedAt = WorkspaceData.now();
         }
         sendChat(project, chat, agent, "@" + agent.name + " Resposta à pergunta '" + question.title + "': " + response,
-                null, mobile, List.of());
+                null, mobile, List.of(), false, null, true, List.of(), previousScreen.equals("files"));
         if (chat.messages.size() == before) {
             question.status = previousStatus;
             question.response = previousResponse;
@@ -971,31 +1060,32 @@ abstract class ChatExecution extends ChatMessages {
         chat.messages.stream().skip(before).filter(message -> "user".equals(message.kind))
                 .findFirst().ifPresent(chat.messages::remove);
         save();
-        if (!mobile) show(previousScreen);
+        if (!mobile && !previousScreen.equals("files")) show(previousScreen);
     }
 
     void startTask(Project project, Agent agent, Task task, List<String> attachments) {
+        if (parkWhileQuotaBlocked(task)) return;
         ChatThread chat = project.chatFor(task);
         Task previousTask = project.tasks.stream()
                 .filter(item -> agent.id.equals(item.agentId) && chat.id.equals(item.chatId)
                         && !task.id.equals(item.id))
                 .reduce((first, second) -> second).orElse(null);
         if (previousTask != null && "Falhou".equals(previousTask.status)) agent.chatSessions.remove(chat.id);
-        task.status = "Em andamento";
-        task.progress = 10;
-        task.updatedAt = WorkspaceData.now();
+        beginCodexAttempt(chat, task);
         agent.status = agent.canEditFiles && !"bloquear".equals(project.writePolicy) ? "trabalhando" : "lendo";
         String context = knowledgeService.retrieve(project, task.prompt, agent.id);
         String sharedContext = sharedProjectContext.build(project, chat, task);
-        String chatSessionId = agent.chatSessions.getOrDefault(chat.id, "");
+        String chatSessionId = task.resumeAfterQuota ? task.quotaSessionId : agent.chatSessions.getOrDefault(chat.id, "");
+        String checkpoint = task.resumeAfterQuota ? CodexContinuation.checkpoint(chat, task) : "";
         List<String> copiedAttachments = new ArrayList<>(attachments);
         CompletableFuture<Void> run = CompletableFuture.runAsync(() -> codexService.run(project, agent, task, context, sharedContext,
-                copiedAttachments, chatSessionId,
+                copiedAttachments, chatSessionId, checkpoint,
                 event -> Platform.runLater(() -> {
-                    if (task.status.equals("Cancelada") || task.status.equals("Interrompendo")) return;
+                    if (!"Em andamento".equals(task.status)) return;
                     switch (event.kind()) {
                         case "session" -> {
                             if (!event.sessionId().isBlank()) agent.chatSessions.put(chat.id, event.sessionId());
+                            recordContinuationSession(task, event);
                         }
                         case "activity", "note", "progress", "status" -> {
                             task.progress = Math.max(task.progress, 25);
@@ -1012,6 +1102,7 @@ abstract class ChatExecution extends ChatMessages {
                             BoardAgentActions.Result boardResult = boardAgentActions.apply(project, event.text());
                             QuestionPayload question = parseQuestion(boardResult.visibleText());
                             task.status = question == null ? "Concluída" : "Aguardando resposta";
+                            task.resumeAfterQuota = false;
                             task.progress = question == null ? 100 : 90;
                             agent.status = "disponível";
                             for (String change : boardResult.changes())
@@ -1050,15 +1141,24 @@ abstract class ChatExecution extends ChatMessages {
                             chat.messages.add(ChatMessage.of("error", agent.id, "Codex", event.text()));
                             startNextQueuedTask(project, agent);
                         }
+                        case "quota" -> {
+                            agent.status = "disponível";
+                            waitForQuotaRenewal(chat, task, event);
+                        }
                         default -> { }
                     }
                     task.updatedAt = WorkspaceData.now();
                     save();
-                    if (project().id.equals(project.id)) show(screen);
+                    if (project() != null && (project().id.equals(project.id)
+                            || "quota".equals(event.kind()) && chatViewVisible())) refreshTaskScreen();
                 })), workers);
         taskRuns.put(task.id, run);
         run.whenComplete((ignored, failure) -> Platform.runLater(() -> {
             taskRuns.remove(task.id, run);
+            if (task.resumeAfterQuota && "Na fila".equals(task.status) && !data.codexQueueQuota.blocked()) {
+                resumeQueuedTasks();
+                return;
+            }
             if (failure != null && "Em andamento".equals(task.status)) {
                 task.status = "Falhou";
                 task.updatedAt = WorkspaceData.now();
@@ -1067,9 +1167,16 @@ abstract class ChatExecution extends ChatMessages {
                         "Falha inesperada ao executar a tarefa: " + failure.getMessage()));
                 startNextQueuedTask(project, agent);
                 save();
-                if (project() != null && project().id.equals(project.id)) show(screen);
+                if (project() != null && project().id.equals(project.id)) refreshTaskScreen();
             }
         }));
     }
+
+    void refreshTaskScreen() {
+        if (chatViewVisible()) refreshVisibleChat();
+        else show(screen);
+    }
+
+    private boolean chatViewVisible() { return "chat".equals(screen) || "files".equals(screen); }
 
 }

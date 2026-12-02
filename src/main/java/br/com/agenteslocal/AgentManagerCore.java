@@ -410,6 +410,7 @@ abstract class AgentManagerCore extends Application {
     abstract boolean sendChat(Project project, ChatThread chat, Agent selected, String rawText, ChatMessage replyTo, boolean mobile, List<String> mobileAttachments, boolean fixedRecipient, QuoteSelection quoteOverride);
     abstract boolean sendChat(Project project, ChatThread chat, Agent selected, String rawText, ChatMessage replyTo, boolean mobile, List<String> mobileAttachments, boolean fixedRecipient, QuoteSelection quoteOverride, boolean preserveComposer);
     abstract boolean sendChat(Project project, ChatThread chat, Agent selected, String rawText, ChatMessage replyTo, boolean mobile, List<String> mobileAttachments, boolean fixedRecipient, QuoteSelection quoteOverride, boolean preserveComposer, List<ChatAnnotation> annotations);
+    abstract boolean sendChat(Project project, ChatThread chat, Agent selected, String rawText, ChatMessage replyTo, boolean mobile, List<String> mobileAttachments, boolean fixedRecipient, QuoteSelection quoteOverride, boolean preserveComposer, List<ChatAnnotation> annotations, boolean docked);
     abstract void delegateAgentMessage(Project project, ChatThread chat, ChatMessage source, boolean automatic);
     abstract Agent nextHandoffRecipient(Project project, ChatMessage source);
     abstract void approve(Project project, Approval approval);
@@ -432,6 +433,7 @@ abstract class AgentManagerCore extends Application {
     abstract Node models();
     abstract VBox planUsageCard(String executable);
     abstract void refreshUsage(String executable, boolean force);
+    abstract void refreshVisibleChat();
     abstract Node settings();
     abstract void restoreRemoteBridge();
     abstract void setMiniPlayerEnabled(boolean enabled);

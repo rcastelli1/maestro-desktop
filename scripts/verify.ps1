@@ -25,6 +25,7 @@ $checks = @(
     'br.com.agenteslocal.board.JiraBoardCheck',
     'br.com.agenteslocal.board.JiraMcpTransportCheck',
     'br.com.agenteslocal.codex.CodexSandboxCheck',
+    'br.com.agenteslocal.codex.CodexQueueQuotaCheck',
     'br.com.agenteslocal.codex.CodexConversationContextCheck',
     'br.com.agenteslocal.codex.ChatAnnotationCheck',
     'br.com.agenteslocal.data.BackupSecurityCheck'

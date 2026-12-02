@@ -46,7 +46,7 @@ public final class WorkspaceRepository {
             for (WorkspaceData.Project project : data.projects) {
                 project.agents.forEach(agent -> agent.status = "disponível");
                 project.tasks.stream().filter(task -> task.status.equals("Em andamento"))
-                        .forEach(task -> task.status = "Interrompida");
+                        .forEach(task -> task.status = task.resumeAfterQuota ? "Na fila" : "Interrompida");
                 project.tasks.stream().filter(task -> task.status.equals("Interrompendo"))
                         .forEach(task -> task.status = "Cancelada");
             }

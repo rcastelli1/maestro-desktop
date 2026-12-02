@@ -1,6 +1,7 @@
 package br.com.agenteslocal.calendar;
 
 import com.google.gson.Gson;
+import com.sun.jna.Platform;
 import com.sun.jna.platform.win32.Crypt32Util;
 
 import java.io.IOException;
@@ -31,6 +32,9 @@ public final class CalendarAccountStore {
     private final Map<String, Account> accounts = new HashMap<>();
 
     public CalendarAccountStore(Path home) throws IOException {
+        if (!Platform.isWindows()) {
+            throw new IOException("A agenda requer o armazenamento de credenciais do Windows.");
+        }
         file = home.resolve("calendar-accounts.dpapi");
         if (!Files.isRegularFile(file)) return;
         try {

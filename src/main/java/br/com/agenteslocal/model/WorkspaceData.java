@@ -1,5 +1,7 @@
 package br.com.agenteslocal.model;
 
+import br.com.agenteslocal.codex.CodexQueueQuota;
+
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -9,6 +11,7 @@ import java.util.Map;
 import java.util.UUID;
 
 public final class WorkspaceData {
+    public CodexQueueQuota codexQueueQuota = new CodexQueueQuota();
     public List<Project> projects = new ArrayList<>();
     public String activeProjectId = "";
     public String codexPath = "";
@@ -16,11 +19,15 @@ public final class WorkspaceData {
     public boolean miniPlayerEnabled = true;
     public boolean sidebarCollapsed = false;
     public boolean fileAutoSave = false;
+    public String fileEditorFont = "";
+    public double fileExplorerWidth = 382;
 
     public void normalize() {
+        if (codexQueueQuota == null) codexQueueQuota = new CodexQueueQuota();
         if (projects == null) projects = new ArrayList<>();
         if (activeProjectId == null) activeProjectId = "";
         if (codexPath == null) codexPath = "";
+        if (fileEditorFont == null) fileEditorFont = "";
         for (Project project : projects) project.normalize();
     }
 
@@ -48,6 +55,7 @@ public final class WorkspaceData {
         public List<ChatMessage> messages = new ArrayList<>();
         public List<ChatThread> chats = new ArrayList<>();
         public String activeChatId = "";
+        public String fileChatId = "";
         public List<Task> tasks = new ArrayList<>();
         /** Legacy board data, migrated into boards on load. */
         public List<BoardColumn> boardColumns = new ArrayList<>();
@@ -75,6 +83,7 @@ public final class WorkspaceData {
             if (messages == null) messages = new ArrayList<>();
             if (chats == null) chats = new ArrayList<>();
             if (activeChatId == null) activeChatId = "";
+            if (fileChatId == null) fileChatId = "";
             if (tasks == null) tasks = new ArrayList<>();
             if (boardColumns == null) boardColumns = new ArrayList<>();
             if (boardCards == null) boardCards = new ArrayList<>();
@@ -518,6 +527,8 @@ public final class WorkspaceData {
         public int delegationDepth = 0;
         public List<String> followupAgentIds = new ArrayList<>();
         public String handoffPlan = "";
+        public boolean resumeAfterQuota;
+        public String quotaSessionId = "";
         public List<String> attachments = new ArrayList<>();
         public String status = "Na fila";
         public int progress = 0;

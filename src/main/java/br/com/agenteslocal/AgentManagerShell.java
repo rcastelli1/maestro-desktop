@@ -64,6 +64,8 @@ import java.util.List;
 
 /** Application startup, navigation, sidebar, and desktop window lifecycle. */
 abstract class AgentManagerShell extends AgentManagerCore {
+    private long sidebarChatApprovals;
+    private long sidebarTaskApprovals;
     @Override
     public void start(Stage primaryStage) {
         stage = primaryStage;
@@ -126,7 +128,9 @@ abstract class AgentManagerShell extends AgentManagerCore {
                     return moveQueuedMessage(project, task, direction);
                 }
                 @Override public void changed(Project project) {
-                    if (data.activeProjectId.equals(project.id)) show(screen);
+                    if (!data.activeProjectId.equals(project.id)) return;
+                    if ("files".equals(screen)) refreshVisibleChat();
+                    else show(screen);
                 }
                 @Override public void registerPush(String token) throws IOException {
                     if (pushNotifications == null) throw new IOException("Notificações indisponíveis neste computador.");
@@ -424,8 +428,7 @@ abstract class AgentManagerShell extends AgentManagerCore {
         if (screen.equals("chat")) {
             root.applyCss();
             root.layout();
-            if (chatHistory == previousHistory) chatHistory.restorePosition();
-            else chatHistory.goToEnd();
+            if (chatHistory != previousHistory) chatHistory.goToEnd();
             if (!focusedChatField.isEmpty() && chatHistory == previousHistory
                     && root.lookup(focusedChatField) instanceof TextInputControl input) {
                 input.requestFocus();
@@ -631,26 +634,31 @@ abstract class AgentManagerShell extends AgentManagerCore {
     }
 
     void createCodexChat(Project project) {
+        ChatThread chat = promptCodexChat(project);
+        if (chat != null) selectChat(project, chat);
+    }
+
+    ChatThread promptCodexChat(Project project) {
         Dialog<ButtonType> prompt = dialog("Novo chat Codex");
         long count = project.chats.stream().filter(ChatThread::isCodex).count();
         TextField name = field("Codex " + (count + 1), "Nome do chat");
         prompt.getDialogPane().setContent(new VBox(8, label("Nome", "row-title"), name,
                 label("Cada chat tem seu próprio histórico. O Codex pode usar contexto das outras conversas deste projeto quando for relevante.", "muted")));
-        if (prompt.showAndWait().orElse(ButtonType.CANCEL).getButtonData() != ButtonBar.ButtonData.OK_DONE) return;
+        if (prompt.showAndWait().orElse(ButtonType.CANCEL).getButtonData() != ButtonBar.ButtonData.OK_DONE) return null;
         String title = name.getText().trim();
         if (title.isBlank() || title.length() > 80) {
             alert("Chat Codex", "Informe um nome de até 80 caracteres.");
-            return;
+            return null;
         }
         if (project.chats.stream().anyMatch(chat -> chat.name.equalsIgnoreCase(title))) {
             alert("Chat Codex", "Já existe uma conversa com esse nome.");
-            return;
+            return null;
         }
         ChatThread chat = new ChatThread();
         chat.name = title;
         chat.codexChat = true;
         project.chats.add(chat);
-        selectChat(project, chat);
+        return chat;
     }
 
     void openPrivateChat(Project project, Agent agent) {
@@ -689,13 +697,11 @@ abstract class AgentManagerShell extends AgentManagerCore {
     }
 
     Button nav(String icon, String title, String page) {
-        Project project = project();
-        long count = 0;
-        if (project != null && (page.equals("chat") || page.equals("tasks"))) {
-            count = project.approvals.stream().filter(approval -> approval.status.equals("Pendente")
-                    && (page.equals("tasks") || ("question".equals(approval.kind)
-                    && project.activeChat().id.equals(project.chatFor(project.task(approval.taskId)).id)))).count();
-        }
+        long count = switch (page) {
+            case "chat" -> sidebarChatApprovals = pendingApprovals(project(), true);
+            case "tasks" -> sidebarTaskApprovals = pendingApprovals(project(), false);
+            default -> 0;
+        };
         Button button = new Button();
         if (data.sidebarCollapsed) {
             StackPane content = new StackPane(UiIcons.icon(icon, 18));
@@ -728,6 +734,21 @@ abstract class AgentManagerShell extends AgentManagerCore {
         if (screen.equals(page) || (page.equals("plugins") && screen.equals("mcps"))) button.getStyleClass().add("selected");
         button.setOnAction(event -> show(page));
         return button;
+    }
+
+    void refreshChatNavigation(Project project) {
+        if (sidebarChatApprovals != pendingApprovals(project, true)
+                || sidebarTaskApprovals != pendingApprovals(project, false)) {
+            root.setLeft(sidebar());
+        }
+    }
+
+    private long pendingApprovals(Project project, boolean chatOnly) {
+        if (project == null) return 0;
+        String chatId = project.activeChat().id;
+        return project.approvals.stream().filter(approval -> "Pendente".equals(approval.status)
+                && (!chatOnly || ("question".equals(approval.kind)
+                && chatId.equals(project.chatFor(project.task(approval.taskId)).id)))).count();
     }
 
 }

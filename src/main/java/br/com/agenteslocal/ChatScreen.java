@@ -22,7 +22,6 @@ import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
 import javafx.animation.TranslateTransition;
 import javafx.application.Platform;
-import javafx.beans.binding.Bindings;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
 import javafx.scene.control.Button;
@@ -59,21 +58,62 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.io.IOException;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /** Chat page layout, composer, and conversation navigation. */
 abstract class ChatScreen extends ProjectsScreen {
     private static final double COLLAPSED_MESSAGE_HEIGHT = 220;
+    private static final Object ROW_REVISION = new Object();
+    private static final Object AVATAR_WORKING = new Object();
     private final Set<String> expandedMessages = new HashSet<>();
     private BorderPane chatLayout;
     private BorderPane chatCenter;
     private TextField chatSearch;
+    private VBox chatQueueHost;
+    private Button chatSchedules;
+    private ScrollPane chatInspector;
+    private boolean chatRefreshPending;
 
-    Node chat() {
+    Node chat() { return chat(false); }
+
+    @Override void refreshVisibleChat() {
+        if (chatRefreshPending) return;
+        chatRefreshPending = true;
+        Platform.runLater(() -> {
+            chatRefreshPending = false;
+            if ("files".equals(screen)) {
+                refreshFileChat();
+                if (project() != null) refreshChatNavigation(project());
+                return;
+            }
+            if (!"chat".equals(screen) || project() == null || root.getCenter() != chatLayout) return;
+            Project current = project();
+            if (current.id.equals(lastChatProjectId) && current.activeChat().id.equals(lastChatId)) chat(true);
+        });
+    }
+
+    abstract void refreshFileChat();
+
+    abstract boolean refreshFileChatComposer(Project project, ChatThread chat);
+
+    void refreshConversationComposer(Project project, ChatThread chat) {
+        if (refreshFileChatComposer(project, chat)) return;
+        show("chat");
+        Platform.runLater(() -> {
+            if (root.lookup(".chat-input") instanceof TextInputControl input) input.requestFocus();
+        });
+    }
+
+    private Node chat(boolean activityOnly) {
         Project project = project();
         ChatThread chat = project.activeChat();
         Agent privateAgent = chat.isPrivate() ? project.agent(chat.privateAgentId) : null;
@@ -96,9 +136,18 @@ abstract class ChatScreen extends ProjectsScreen {
         if (!reuseHistory) messages.getStyleClass().add("messages");
         String searchText = reuseHistory ? chatSearch.getText() : "";
         boolean searchOpen = reuseHistory && chatSearch.isVisible();
-        renderChatSearch(project, chat, messages, searchText, reuseHistory);
+        renderChatSearch(project, chat, messages, searchText, reuseHistory, activityOnly);
         lastChatId = chat.id;
         lastChatProjectId = project.id;
+        if (activityOnly) {
+            replaceChatQueue(project);
+            refreshChatNavigation(project);
+            if (chatSchedules != null) chatSchedules.setText(chatScheduleTitle(project, chat));
+            double inspectorPosition = chatInspector.getVvalue();
+            chatInspector.setContent(buildChatInspector(project, chat));
+            chatInspector.setVvalue(inspectorPosition);
+            return layout;
+        }
 
         TextArea input = new TextArea(drafts.getOrDefault(chatKey, "")) {
             @Override public void paste() {
@@ -173,8 +222,8 @@ abstract class ChatScreen extends ProjectsScreen {
         participants.setVisible(!searchOpen);
         participants.setManaged(!searchOpen);
         search.textProperty().addListener((o, before, after) -> {
-            chatHistory.cancelRestore();
-            renderChatSearch(project, chat, messages, after, false);
+            chatHistory.scrollTo(0);
+            renderChatSearch(project, chat, messages, after, false, false);
         });
         Button searchButton = new Button();
         searchButton.setGraphic(UiIcons.icon("search", 18));
@@ -190,10 +239,11 @@ abstract class ChatScreen extends ProjectsScreen {
             else search.clear();
         });
         HBox header = row(18, headerTitle, grow(), participants, search, searchButton);
+        chatSchedules = null;
         if (!chat.isCodex()) {
-            long scheduledCount = project.scheduledMessages.stream().filter(item -> chat.id.equals(item.chatId)).count();
-            Button pendingSchedules = button("Agendadas " + scheduledCount, "link-button",
+            Button pendingSchedules = button(chatScheduleTitle(project, chat), "link-button",
                     () -> showScheduledDialog(project, chat, input.getText()));
+            chatSchedules = pendingSchedules;
             pendingSchedules.setTooltip(new Tooltip("Ver e cancelar mensagens agendadas"));
             header.getChildren().add(header.getChildren().size() - 2, pendingSchedules);
         }
@@ -205,58 +255,14 @@ abstract class ChatScreen extends ProjectsScreen {
             chatTimeline = messages;
             chatHistory = history;
             messages.setAlignment(Pos.BOTTOM_LEFT);
-            messages.minHeightProperty().bind(Bindings.createDoubleBinding(
-                    () -> history.getViewportBounds().getHeight(), history.viewportBoundsProperty()));
             center.setCenter(history);
         }
 
         VBox composer = new VBox(7);
         composer.getStyleClass().add("composer-area");
-        List<Task> queued = QueuedMessages.list(project);
-        if (!queued.isEmpty()) {
-            VBox queuePanel = new VBox(6);
-            queuePanel.getStyleClass().add("chat-queue");
-            queuePanel.setMaxWidth(760);
-            queuePanel.getChildren().add(label("FILA DO PROJETO · " + queued.size(), "eyebrow"));
-            VBox queueRows = new VBox(4);
-            for (Task task : queued) {
-                Agent owner = project.agent(task.agentId);
-                ChatThread origin = project.chat(task.chatId);
-                ChatMessage userMessage = QueuedMessages.userMessage(project, task);
-                Label preview = label(shorten(userMessage == null ? task.title
-                        : copyableMessageText(userMessage), 90), "chat-queue-text");
-                preview.setWrapText(true);
-                Label detail = label((chat.isCodex() ? "Codex" : owner == null ? "Agente removido" : owner.name) + " · "
-                        + (origin == null ? "Conversa removida" : origin.name)
-                        + ("Pausada".equals(task.status) ? " · Pausada" : ""), "tiny-muted");
-                VBox content = new VBox(2, preview, detail);
-                HBox.setHgrow(content, Priority.ALWAYS);
-                Button up = button("↑", "chat-queue-action", () -> moveQueuedMessage(project, task, "up"));
-                up.setTooltip(new Tooltip("Aumentar prioridade para este agente"));
-                Button down = button("↓", "chat-queue-action", () -> moveQueuedMessage(project, task, "down"));
-                down.setTooltip(new Tooltip("Diminuir prioridade para este agente"));
-                int position = queued.indexOf(task);
-                up.setDisable(queued.subList(0, position).stream()
-                        .noneMatch(item -> QueuedMessages.sameQueue(task, item)));
-                down.setDisable(queued.subList(position + 1, queued.size()).stream()
-                        .noneMatch(item -> QueuedMessages.sameQueue(task, item)));
-                HBox line = row(5, content, up, down);
-                if (userMessage != null) {
-                    Button edit = button("Editar", "chat-queue-action", () -> editQueuedDialog(project, task));
-                    Button remove = button("Apagar", "chat-queue-action", () -> {
-                        if (confirm("Apagar mensagem", "Remover esta mensagem da fila antes de executar?"))
-                            deleteQueuedMessage(project, task);
-                    });
-                    line.getChildren().addAll(edit, remove);
-                }
-                line.getStyleClass().add("chat-queue-row");
-                queueRows.getChildren().add(line);
-            }
-            ScrollPane queueScroll = scroll(queueRows);
-            queueScroll.setPrefHeight(Math.min(156, queued.size() * 51 + 8));
-            queuePanel.getChildren().add(queueScroll);
-            composer.getChildren().add(new StackPane(queuePanel));
-        }
+        chatQueueHost = new VBox(7);
+        composer.getChildren().add(chatQueueHost);
+        replaceChatQueue(project);
         ChatMessage replying = replyDrafts.get(chatKey);
         if (replying != null) composer.getChildren().add(replyDraftPreview(project, chat, replying));
         List<ChatAnnotation> notes = annotationDrafts.get(chatKey);
@@ -294,6 +300,84 @@ abstract class ChatScreen extends ProjectsScreen {
         }
         center.setBottom(composer);
 
+        chatInspector = new ScrollPane(buildChatInspector(project, chat));
+        chatInspector.setFitToWidth(true);
+        chatInspector.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        chatInspector.setPrefWidth(300);
+        chatInspector.setMinWidth(300);
+        chatInspector.setMaxWidth(300);
+        chatInspector.getStyleClass().add("chat-inspector-scroll");
+        layout.setRight(chatInspector);
+        return layout;
+    }
+
+    private String chatScheduleTitle(Project project, ChatThread chat) {
+        return "Agendadas " + project.scheduledMessages.stream().filter(item -> chat.id.equals(item.chatId)).count();
+    }
+
+    private void replaceChatQueue(Project project) {
+        List<Node> panels = new ArrayList<>();
+        List<Task> queued = QueuedMessages.list(project);
+        if (data.codexQueueQuota.blocked()) {
+            boolean hasPending = queued.stream().anyMatch(task -> "Na fila".equals(task.status));
+            panels.add(new StackPane(quotaNotice(hasPending)));
+        }
+        if (!queued.isEmpty()) {
+            VBox queuePanel = new VBox(6);
+            queuePanel.getStyleClass().add("chat-queue");
+            queuePanel.setMaxWidth(760);
+            queuePanel.getChildren().add(label("FILA DO PROJETO · " + queued.size(), "eyebrow"));
+            VBox queueRows = new VBox(4);
+            for (Task task : queued) {
+                Agent owner = project.agent(task.agentId);
+                ChatThread origin = project.chat(task.chatId);
+                ChatMessage userMessage = QueuedMessages.userMessage(project, task);
+                Label preview = label(shorten(userMessage == null ? task.title
+                        : copyableMessageText(userMessage), 90), "chat-queue-text");
+                preview.setWrapText(true);
+                Label detail = label((ChatThread.CODEX_ID.equals(task.agentId) ? "Codex" : owner == null ? "Agente removido" : owner.name) + " · "
+                        + (origin == null ? "Conversa removida" : origin.name)
+                        + (task.resumeAfterQuota ? " · Retoma primeiro" : "")
+                        + ("Pausada".equals(task.status) ? " · Pausada" : ""), "tiny-muted");
+                VBox content = new VBox(2, preview, detail);
+                HBox.setHgrow(content, Priority.ALWAYS);
+                Button up = button("↑", "chat-queue-action", () -> moveQueuedMessage(project, task, "up"));
+                up.setTooltip(new Tooltip("Aumentar prioridade para este agente"));
+                Button down = button("↓", "chat-queue-action", () -> moveQueuedMessage(project, task, "down"));
+                down.setTooltip(new Tooltip("Diminuir prioridade para este agente"));
+                int position = queued.indexOf(task);
+                up.setDisable(task.resumeAfterQuota || queued.subList(0, position).stream()
+                        .noneMatch(item -> !item.resumeAfterQuota && QueuedMessages.sameQueue(task, item)));
+                down.setDisable(task.resumeAfterQuota || queued.subList(position + 1, queued.size()).stream()
+                        .noneMatch(item -> !item.resumeAfterQuota && QueuedMessages.sameQueue(task, item)));
+                HBox line = row(5, content, up, down);
+                if (task.resumeAfterQuota) {
+                    line.getChildren().add(button("Cancelar retomada", "chat-queue-action", () -> {
+                        if (confirm("Cancelar retomada", "Cancelar a retomada automática desta tarefa?"))
+                            deleteQueuedMessage(project, task);
+                    }));
+                } else if (userMessage != null) {
+                    Button edit = button("Editar", "chat-queue-action", () -> editQueuedDialog(project, task));
+                    Button remove = button("Apagar", "chat-queue-action", () -> {
+                        if (confirm("Apagar mensagem", "Remover esta mensagem da fila antes de executar?"))
+                            deleteQueuedMessage(project, task);
+                    });
+                    line.getChildren().addAll(edit, remove);
+                }
+                line.getStyleClass().add("chat-queue-row");
+                queueRows.getChildren().add(line);
+            }
+            ScrollPane queueScroll = scroll(queueRows);
+            queueScroll.setPrefHeight(Math.min(156, queued.size() * 51 + 8));
+            queuePanel.getChildren().add(queueScroll);
+            panels.add(new StackPane(queuePanel));
+        }
+        chatQueueHost.getChildren().setAll(panels);
+        chatQueueHost.setManaged(!panels.isEmpty());
+        chatQueueHost.setVisible(!panels.isEmpty());
+    }
+
+    private VBox buildChatInspector(Project project, ChatThread chat) {
         VBox inspector = new VBox(9);
         inspector.getStyleClass().add("chat-inspector");
         inspector.setPrefWidth(300);
@@ -370,15 +454,21 @@ abstract class ChatScreen extends ProjectsScreen {
         chatUsageHost = new VBox(planUsageCard(executable));
         inspector.getChildren().add(chatUsageHost);
         refreshUsage(executable, false);
-        ScrollPane inspectorScroll = new ScrollPane(inspector);
-        inspectorScroll.setFitToWidth(true);
-        inspectorScroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
-        inspectorScroll.setPrefWidth(300);
-        inspectorScroll.setMinWidth(300);
-        inspectorScroll.setMaxWidth(300);
-        inspectorScroll.getStyleClass().add("chat-inspector-scroll");
-        layout.setRight(inspectorScroll);
-        return layout;
+        return inspector;
+    }
+
+    private VBox quotaNotice(boolean hasPending) {
+        String title = "Limite de uso do Codex atingido";
+        long resetsAt = data.codexQueueQuota.resetsAt();
+        if (resetsAt > 0) title += " · Renovação prevista em " + Instant.ofEpochMilli(resetsAt)
+                .atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("dd/MM 'às' HH:mm"));
+        String detail = hasPending
+                ? "Os itens da fila serão enviados automaticamente quando o limite renovar."
+                : "O Maestro está aguardando a renovação do limite.";
+        VBox notice = new VBox(4, label(title, "chat-quota-title"), label(detail, "muted"));
+        notice.getStyleClass().add("chat-quota-notice");
+        notice.setMaxWidth(760);
+        return notice;
     }
 
     private void resizeChatInput(TextArea input) {
@@ -447,28 +537,39 @@ abstract class ChatScreen extends ProjectsScreen {
     }
 
     private void sendComposerMessage(Project project, ChatThread chat, TextArea input) {
+        sendComposerMessage(project, chat, input, chatHistory, false);
+    }
+
+    boolean sendComposerMessage(Project project, ChatThread chat, TextArea input, ChatHistory history, boolean docked) {
         String chatKey = project.id + ":" + chat.id;
         List<ChatAnnotation> notes = annotationDrafts.getOrDefault(chatKey, List.of());
         if (notes.stream().anyMatch(note -> note.comment == null || note.comment.isBlank())) {
             alert("Anotações", "Escreva um comentário em cada trecho ou remova a anotação vazia.");
-            return;
+            return false;
         }
         String text = input.getText();
         boolean converted = LongTextAttachment.shouldAttach(text);
         if (converted) {
-            if (!attachLongText(project, chat, text, false)) return;
+            if (!attachLongText(project, chat, text, false)) return false;
             drafts.put(chatKey, "");
             text = "";
         }
-        boolean followOwnMessage = chatHistory != null && chatHistory.isAtEnd();
-        boolean sent = sendChat(project, chat, selectedChatAgent(project), text,
+        boolean followOwnMessage = history != null && history.isAtEnd();
+        boolean sent = sendChat(project, chat, selectedChatAgent(project, chat), text,
                 replyDrafts.get(chatKey), false, List.of(), false, null, false,
-                notes);
-        if (sent && followOwnMessage) chatHistory.goToEnd();
-        if (converted && !sent) show("chat");
+                notes, docked);
+        if (sent && followOwnMessage) {
+            if (docked) Platform.runLater(history::goToEnd);
+            else chatHistory.goToEnd();
+        }
+        if (converted && !sent) {
+            if (docked) input.clear();
+            refreshConversationComposer(project, chat);
+        }
+        return sent;
     }
 
-    private boolean attachLongText(Project project, ChatThread chat, String text, boolean refresh) {
+    boolean attachLongText(Project project, ChatThread chat, String text, boolean refresh) {
         if (text.length() > LongTextAttachment.MAX_CHARACTERS) {
             alert("Texto longo", "O texto ultrapassa " + LongTextAttachment.MAX_CHARACTERS
                     + " caracteres. Divida-o em partes menores antes de enviar.");
@@ -479,7 +580,7 @@ abstract class ChatScreen extends ProjectsScreen {
                     text.getBytes(StandardCharsets.UTF_8));
             String chatKey = project.id + ":" + chat.id;
             pendingAttachments.computeIfAbsent(chatKey, ignored -> new ArrayList<>()).add(stored.toString());
-            if (refresh) show("chat");
+            if (refresh) refreshConversationComposer(project, chat);
             return true;
         } catch (IOException error) {
             alert("Texto longo", "Não foi possível criar o anexo de texto: " + error.getMessage());
@@ -519,7 +620,7 @@ abstract class ChatScreen extends ProjectsScreen {
             Button remove = button("✕", "chat-reply-cancel", () -> {
                 notes.remove(note);
                 if (notes.isEmpty()) annotationDrafts.remove(key);
-                show("chat");
+                refreshConversationComposer(project, chat);
             });
             remove.setTooltip(new Tooltip("Remover esta anotação"));
             VBox row = new VBox(4, excerpt, row(7, comment, remove));
@@ -540,10 +641,7 @@ abstract class ChatScreen extends ProjectsScreen {
         quoteDrafts.remove(key);
         Agent owner = messageOwner(project, original);
         if (!chat.isPrivate() && owner != null) selectedAgentId = owner.id;
-        show("chat");
-        Platform.runLater(() -> {
-            if (root.lookup(".chat-input") instanceof TextInputControl input) input.requestFocus();
-        });
+        refreshConversationComposer(project, chat);
     }
 
     void beginQuoteReply(Project project, ChatThread chat, ChatMessage original,
@@ -555,10 +653,7 @@ abstract class ChatScreen extends ProjectsScreen {
                 selected.selectionEnd(), selected.selectedText()));
         Agent owner = messageOwner(project, original);
         if (!chat.isPrivate() && owner != null) selectedAgentId = owner.id;
-        show("chat");
-        Platform.runLater(() -> {
-            if (root.lookup(".chat-input") instanceof TextInputControl input) input.requestFocus();
-        });
+        refreshConversationComposer(project, chat);
     }
 
     void showInlineQuoteEditor(Project project, ChatThread chat, ChatMessage original,
@@ -592,10 +687,7 @@ abstract class ChatScreen extends ProjectsScreen {
             annotationDrafts.computeIfAbsent(key, ignored -> new ArrayList<>()).add(note);
             if (!chat.isPrivate() && owner != null) selectedAgentId = owner.id;
             popup.hide();
-            show("chat");
-            Platform.runLater(() -> {
-                if (root.lookup(".chat-input") instanceof TextInputControl input) input.requestFocus();
-            });
+            refreshConversationComposer(project, chat);
         });
         comment.setOnAction(event -> add.fire());
         VBox panel = new VBox(10, title, excerpt, comment, row(7, cancel, grow(), add));
@@ -614,10 +706,7 @@ abstract class ChatScreen extends ProjectsScreen {
         String key = project.id + ":" + chat.id;
         replyDrafts.remove(key);
         quoteDrafts.remove(key);
-        show("chat");
-        Platform.runLater(() -> {
-            if (root.lookup(".chat-input") instanceof TextInputControl input) input.requestFocus();
-        });
+        refreshConversationComposer(project, chat);
     }
 
     String replySender(ChatMessage message) {
@@ -744,19 +833,17 @@ abstract class ChatScreen extends ProjectsScreen {
     }
 
     void jumpToMessage(String messageId) {
-        if (chatTimeline == null || chatHistory == null) return;
-        Node target = chatTimeline.getChildren().stream().filter(node -> {
+        jumpToMessage(chatHistory, chatTimeline, messageId);
+    }
+
+    void jumpToMessage(ChatHistory history, VBox timeline, String messageId) {
+        if (timeline == null || history == null) return;
+        Node target = timeline.getChildren().stream().filter(node -> {
             if (!(node.getUserData() instanceof String key)) return false;
             return key.equals(messageId) || key.startsWith(messageId + ":");
         }).findFirst().orElse(null);
         if (target == null) return;
-        chatHistory.cancelRestore();
-        double viewport = chatHistory.getViewportBounds().getHeight();
-        double available = chatTimeline.getLayoutBounds().getHeight() - viewport;
-        if (available > 0) {
-            double y = target.getBoundsInParent().getMinY();
-            chatHistory.setVvalue(Math.max(0, Math.min(1, (y - viewport * .3) / available)));
-        }
+        history.reveal(target);
         target.getStyleClass().add("chat-jump-highlight");
         Timeline clear = new Timeline(new KeyFrame(Duration.seconds(1.3),
                 event -> target.getStyleClass().remove("chat-jump-highlight")));
@@ -832,33 +919,53 @@ abstract class ChatScreen extends ProjectsScreen {
     }
 
     Agent selectedChatAgent(Project project) {
-        ChatThread chat = project.activeChat();
+        return selectedChatAgent(project, project.activeChat());
+    }
+
+    private Agent selectedChatAgent(Project project, ChatThread chat) {
         if (chat.isPrivate()) return project.agent(chat.privateAgentId);
         return project.defaultAgent();
     }
 
     StackPane smallAvatar(Agent agent, double radius) {
-        return new AgentCharacterView(agent.visualId, radius * 2, !data.reduceAnimations, false,
-                agent.color, agent.eyeColor, agentWorking(agent), agent.animations);
+        boolean working = agentWorking(agent);
+        StackPane avatar = new AgentCharacterView(agent.visualId, radius * 2, !data.reduceAnimations, false,
+                agent.color, agent.eyeColor, working, agent.animations);
+        avatar.getProperties().put(AVATAR_WORKING, working);
+        return avatar;
     }
 
-    private void renderChatSearch(Project project, ChatThread chat, VBox messages, String text, boolean animateNew) {
+    private void refreshMessageAvatar(Node entry, Agent agent) {
+        if (agent == null || !(entry instanceof HBox line) || line.getChildren().isEmpty()) return;
+        Node avatar = line.getChildren().getFirst();
+        if (avatar instanceof AgentCharacterView
+                && !Boolean.valueOf(agentWorking(agent)).equals(avatar.getProperties().get(AVATAR_WORKING))) {
+            line.getChildren().set(0, smallAvatar(agent, 16));
+        }
+    }
+
+    private void renderChatSearch(Project project, ChatThread chat, VBox messages, String text,
+                                  boolean animateNew, boolean activityOnly) {
         String query = text.trim().toLowerCase(Locale.ROOT);
         if (query.isBlank()) {
-            renderChatTimeline(project, chat, messages, chat.messages, animateNew, true);
+            renderChatTimeline(project, chat, messages, chat.messages, animateNew, true, activityOnly);
             return;
         }
         List<ChatMessage> results = chat.messages.stream().filter(message ->
                 message.text.toLowerCase(Locale.ROOT).contains(query)
                         || message.sender.toLowerCase(Locale.ROOT).contains(query)).toList();
-        renderChatTimeline(project, chat, messages, results, false, false);
+        renderChatTimeline(project, chat, messages, results, false, false, activityOnly);
         if (messages.getChildren().isEmpty()) messages.getChildren().add(label("Nenhuma mensagem encontrada.", "muted"));
     }
 
     private void renderChatTimeline(Project project, ChatThread chat, VBox container, List<ChatMessage> entries,
-                                    boolean animateNew, boolean showTyping) {
+                                    boolean animateNew, boolean showTyping, boolean activityOnly) {
         stopChatAnimations();
         List<Node> rows = new ArrayList<>();
+        Map<String, Node> existing = new HashMap<>();
+        if (activityOnly) for (Node row : container.getChildren()) {
+            if (row.getUserData() instanceof String id) existing.put(id, row);
+        }
         for (int index = 0; index < entries.size();) {
             ChatMessage message = entries.get(index);
             if ("progress".equals(message.kind)) {
@@ -877,20 +984,44 @@ abstract class ChatScreen extends ProjectsScreen {
                 }
                 ChatMessage note = group.stream().filter(this::isProgressNote).findFirst().orElse(null);
                 if (note != null) {
-                    Node entry = progressBubble(project, chat, group, note);
-                    decorateChatEntry(entry, project, chat, note);
-                    addChatEntry(rows, entry, note.id, note.id, animateNew);
+                    String revision = group.getLast().id;
+                    Node entry = existing.get(note.id);
+                    if (entry != null && revision.equals(entry.getProperties().get(ROW_REVISION))) {
+                        refreshMessageAvatar(entry, project.agent(note.agentId));
+                        rows.add(entry);
+                    } else {
+                        entry = progressBubble(project, chat, group, note);
+                        entry.getProperties().put(ROW_REVISION, revision);
+                        decorateChatEntry(entry, project, chat, note);
+                        addChatEntry(rows, entry, note.id, note.id, animateNew);
+                    }
                 }
             } else {
                 String visualKey = message.id;
+                String revision = "";
+                boolean liveApproval = false;
+                String avatarAgentId = message.agentId;
                 if ("approval".equals(message.kind)) {
                     Approval approval = project.approvals.stream().filter(a -> a.id.equals(message.agentId))
                             .findFirst().orElse(null);
-                    if (approval != null) visualKey += ":" + approval.status;
+                    if (approval != null) {
+                        avatarAgentId = approval.agentId;
+                        visualKey += ":" + approval.status;
+                        Task task = project.task(approval.taskId);
+                        liveApproval = task != null && "Em andamento".equals(task.status);
+                        revision = approval.status + ":" + (task == null ? "" : task.status);
+                    }
                 }
-                Node entry = chatMessage(project, chat, message);
-                decorateChatEntry(entry, project, chat, message);
-                addChatEntry(rows, entry, message.id, visualKey, animateNew);
+                Node entry = existing.get(message.id);
+                if (!liveApproval && entry != null && revision.equals(entry.getProperties().get(ROW_REVISION))) {
+                    refreshMessageAvatar(entry, project.agent(avatarAgentId));
+                    rows.add(entry);
+                } else {
+                    entry = chatMessage(project, chat, message);
+                    entry.getProperties().put(ROW_REVISION, revision);
+                    decorateChatEntry(entry, project, chat, message);
+                    addChatEntry(rows, entry, message.id, visualKey, animateNew);
+                }
                 index++;
             }
         }
@@ -919,7 +1050,19 @@ abstract class ChatScreen extends ProjectsScreen {
                 }
             }
         }
-        container.getChildren().setAll(rows);
+        var children = container.getChildren();
+        Set<Node> retained = new HashSet<>(rows);
+        children.removeIf(node -> !retained.contains(node));
+        for (int index = 0; index < rows.size(); index++) {
+            Node row = rows.get(index);
+            if (index < children.size() && children.get(index) == row) continue;
+            children.remove(row);
+            children.add(index, row);
+        }
+    }
+
+    void renderFileChatTimeline(Project project, ChatThread chat, VBox container) {
+        renderChatTimeline(project, chat, container, chat.messages, false, false, true);
     }
 
     boolean isProgressNote(ChatMessage message) {

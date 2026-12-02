@@ -5,6 +5,7 @@ import br.com.agenteslocal.model.WorkspaceData.ChatThread;
 import br.com.agenteslocal.model.WorkspaceData.Project;
 import br.com.agenteslocal.model.WorkspaceData.Task;
 
+import java.util.Comparator;
 import java.util.List;
 
 /** The order in Project.tasks is the execution order for each agent's pending work. */
@@ -16,7 +17,19 @@ public final class QueuedMessages {
     }
 
     public static List<Task> list(Project project) {
-        return project.tasks.stream().filter(QueuedMessages::pending).toList();
+        return project.tasks.stream().filter(QueuedMessages::pending)
+                .sorted(Comparator.comparing(task -> !task.resumeAfterQuota)).toList();
+    }
+
+    public static Task next(Project project, String agentId, String chatId) {
+        Task first = null;
+        for (Task task : project.tasks) {
+            if (!"Na fila".equals(task.status) || !agentId.equals(task.agentId)) continue;
+            if (ChatThread.CODEX_ID.equals(agentId) && !chatId.equals(task.chatId)) continue;
+            if (task.resumeAfterQuota) return task;
+            if (first == null) first = task;
+        }
+        return first;
     }
 
     public static ChatMessage userMessage(Project project, Task task) {
@@ -27,14 +40,14 @@ public final class QueuedMessages {
     }
 
     public static boolean move(Project project, Task task, String direction) {
-        if (!pending(task)) return false;
+        if (!pending(task) || task.resumeAfterQuota) return false;
         int current = project.tasks.indexOf(task);
         if (current < 0) return false;
         int target = -1;
         if ("up".equals(direction) || "top".equals(direction)) {
             for (int index = current - 1; index >= 0; index--) {
                 Task candidate = project.tasks.get(index);
-                if (pending(candidate) && sameQueue(task, candidate)) {
+                if (pending(candidate) && !candidate.resumeAfterQuota && sameQueue(task, candidate)) {
                     target = index;
                     if ("up".equals(direction)) break;
                 }
@@ -42,7 +55,7 @@ public final class QueuedMessages {
         } else if ("down".equals(direction)) {
             for (int index = current + 1; index < project.tasks.size(); index++) {
                 Task candidate = project.tasks.get(index);
-                if (pending(candidate) && sameQueue(task, candidate)) {
+                if (pending(candidate) && !candidate.resumeAfterQuota && sameQueue(task, candidate)) {
                     target = index;
                     break;
                 }

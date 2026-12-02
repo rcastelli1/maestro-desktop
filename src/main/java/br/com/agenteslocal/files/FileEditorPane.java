@@ -74,6 +74,8 @@ public final class FileEditorPane extends BorderPane {
 
     public ProjectFileEditor.Document document() { return document; }
 
+    public void setCodeFont(String family) { area.setStyle(EditorFonts.style(family)); }
+
     public void refreshStatus() { updateStatus(); }
 
     public Label statusBar() { return status; }

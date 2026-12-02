@@ -28,7 +28,9 @@ public final class CodexService {
     private final Set<String> cancelled = ConcurrentHashMap.newKeySet();
     private String configuredExecutable = "";
 
-    public record Event(String kind, String text, String sessionId) {}
+    public record Event(String kind, String text, String sessionId, long quotaResetAt) {
+        public Event(String kind, String text, String sessionId) { this(kind, text, sessionId, 0); }
+    }
 
     public boolean available() {
         return executable() != null;
@@ -120,15 +122,32 @@ public final class CodexService {
     public void run(Project project, Agent agent, Task task, String knowledge, String sharedContext,
                     List<String> attachments, String chatSessionId,
                     Consumer<Event> callback) {
+        run(project, agent, task, knowledge, sharedContext, attachments, chatSessionId, "", callback);
+    }
+
+    public void run(Project project, Agent agent, Task task, String knowledge, String sharedContext,
+                    List<String> attachments, String chatSessionId, String checkpoint, Consumer<Event> callback) {
         if (cancelled.remove(task.id)) return;
+        try {
+            Event result = runAttempt(project, agent, task, knowledge, sharedContext, attachments, chatSessionId, checkpoint, callback);
+            if (!cancelled.contains(task.id) && task.resumeAfterQuota && !result.sessionId().isBlank()
+                    && "error".equals(result.kind()) && CodexFailure.missingSession(result.text())) {
+                result = runAttempt(project, agent, task, knowledge, sharedContext, attachments, "", checkpoint, callback);
+            }
+            if (!cancelled.contains(task.id)) callback.accept(result);
+        } finally {
+            cancelled.remove(task.id);
+        }
+    }
+
+    private Event runAttempt(Project project, Agent agent, Task task, String knowledge, String sharedContext,
+                             List<String> attachments, String chatSessionId, String checkpoint, Consumer<Event> callback) {
         String executable = executable();
         if (executable == null) {
-            callback.accept(new Event("error", "Codex CLI não encontrado. Configure o caminho em AGENTES_CODEX_PATH.", ""));
-            return;
+            return new Event("error", "Codex CLI não encontrado. Configure o caminho em AGENTES_CODEX_PATH.", "");
         }
         if (project.folder.isBlank() || !Files.isDirectory(Path.of(project.folder))) {
-            callback.accept(new Event("error", "Selecione uma pasta válida para o projeto antes de enviar tarefas.", ""));
-            return;
+            return new Event("error", "Selecione uma pasta válida para o projeto antes de enviar tarefas.", "");
         }
 
         boolean writable = agent.canEditFiles && !"bloquear".equals(project.writePolicy);
@@ -203,15 +222,17 @@ public final class CodexService {
                     + "Ao trabalhar, informe brevemente as ações observáveis e o resultado; não exponha raciocínio interno.\n"
                     + "\nSolicitação atual do usuário:\n" + task.prompt;
         }
+        if (task.resumeAfterQuota) prompt += "\n\n" + CodexContinuation.instruction(checkpoint, resume);
 
         Process process = null;
         StringBuilder stderr = new StringBuilder();
         CodexProgress progress = new CodexProgress();
-        String sessionId = "";
+        String sessionId = resume ? chatSessionId : "";
         boolean turnFailed = false;
         boolean turnCompleted = false;
         String failureDetail = "";
         String lastError = "";
+        String quotaSignal = "";
         try {
             process = new ProcessBuilder(command).directory(Path.of(project.folder).toFile()).start();
             running.put(task.id, process);
@@ -253,36 +274,44 @@ public final class CodexService {
                     } else if (type.equals("turn.failed")) {
                         turnFailed = true;
                         failureDetail = CodexFailure.detail(event);
+                        if (CodexFailure.planLimit(event.toString())) quotaSignal = event.toString();
                     } else if (type.equals("error")) {
                         lastError = CodexFailure.detail(event);
+                        if (CodexFailure.planLimit(event.toString())) quotaSignal = event.toString();
                     }
                 }
             }
             int exit = process.waitFor();
+            errorReader.join(1_000);
+            String stderrText = stderr.toString().trim();
+            if (quotaSignal.isBlank() && CodexFailure.planLimit(stderrText)) quotaSignal = stderrText;
             String finalAnswer = progress.finalMessage();
+            if ((turnFailed || !turnCompleted) && !quotaSignal.isBlank()) {
+                if (!finalAnswer.isBlank()) callback.accept(new Event("note", finalAnswer, sessionId));
+                return new Event("quota", "Limite de uso do Codex atingido.", sessionId,
+                        CodexFailure.quotaResetMillis(quotaSignal.replace("\\\"", "\"")));
+            }
             if (turnFailed) {
                 String detail = !failureDetail.isBlank() ? failureDetail : lastError;
-                callback.accept(new Event("error", detail.isBlank()
-                        ? "O Codex informou uma falha nesta tarefa." : detail, sessionId));
+                return new Event("error", detail.isBlank()
+                        ? "O Codex informou uma falha nesta tarefa." : detail, sessionId);
             } else if (!turnCompleted && !lastError.isBlank()) {
-                callback.accept(new Event("error", lastError, sessionId));
+                return new Event("error", lastError, sessionId);
             } else if (exit == 0 && !finalAnswer.isBlank()) {
-                callback.accept(new Event("complete", finalAnswer, sessionId));
+                return new Event("complete", finalAnswer, sessionId);
             } else if (exit == 0) {
-                callback.accept(new Event("complete", "Tarefa finalizada pelo Codex. Veja as alterações na tela Arquivos.", sessionId));
+                return new Event("complete", "Tarefa finalizada pelo Codex. Veja as alterações na tela Arquivos.", sessionId);
             } else {
-                String details = stderr.toString().trim();
-                callback.accept(new Event("error", !lastError.isBlank() ? lastError
-                        : details.isBlank() ? "Codex terminou com código " + exit : details, sessionId));
+                return new Event("error", !lastError.isBlank() ? lastError
+                        : stderrText.isBlank() ? "Codex terminou com código " + exit : stderrText, sessionId);
             }
         } catch (IOException e) {
-            callback.accept(new Event("error", "Não foi possível iniciar o Codex: " + e.getMessage(), sessionId));
+            return new Event("error", "Não foi possível iniciar o Codex: " + e.getMessage(), sessionId);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            callback.accept(new Event("error", "Tarefa interrompida.", sessionId));
+            return new Event("error", "Tarefa interrompida.", sessionId);
         } finally {
             running.remove(task.id);
-            cancelled.remove(task.id);
             if (process != null && process.isAlive()) process.destroy();
         }
     }

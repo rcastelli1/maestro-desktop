@@ -1,135 +1,155 @@
 package br.com.agenteslocal;
 
-import javafx.application.Platform;
-import javafx.geometry.Bounds;
+import javafx.geometry.Orientation;
 import javafx.scene.Node;
-import javafx.scene.Scene;
 import javafx.scene.control.ScrollBar;
-import javafx.scene.control.ScrollPane;
-import javafx.scene.input.KeyEvent;
-import javafx.scene.input.MouseEvent;
-import javafx.scene.input.ScrollEvent;
+import javafx.scene.input.KeyCode;
+import javafx.scene.layout.Pane;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
+import javafx.scene.shape.Rectangle;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
-final class ChatHistory extends ScrollPane {
+/** A clipped chat timeline whose position is measured in pixels from a visible message. */
+final class ChatHistory extends Region {
     private record Anchor(String id, double offset) { }
-    private record Position(double offset, List<Anchor> anchors, boolean end) { }
 
     private final VBox timeline;
-    private final Runnable afterLayout = this::restoreAfterPulse;
-    private Position pending;
-    private int remainingPulses;
+    private final Pane viewport = new Pane();
+    private final Rectangle clip = new Rectangle();
+    private final ScrollBar scrollbar = new ScrollBar();
+    private List<Anchor> anchors = List.of();
+    private double offset;
+    private boolean pinToEnd;
+    private boolean layingOut;
 
     ChatHistory(VBox timeline) {
-        super(timeline);
         this.timeline = timeline;
-        setFitToWidth(true);
-        setMinHeight(0);
-        getStyleClass().addAll("main-scroll", "chat-history");
-        sceneProperty().addListener((observable, previous, current) -> {
-            if (previous != null) previous.removePostLayoutPulseListener(afterLayout);
-            if (current != null) current.addPostLayoutPulseListener(afterLayout);
-            if (current == null) cancelRestore();
+        getStyleClass().add("chat-history");
+        setMinSize(0, 0);
+        setFocusTraversable(true);
+        viewport.getStyleClass().add("viewport");
+        viewport.setManaged(false);
+        viewport.setClip(clip);
+        timeline.setManaged(false);
+        viewport.getChildren().add(timeline);
+        scrollbar.setManaged(false);
+        scrollbar.setOrientation(Orientation.VERTICAL);
+        scrollbar.setUnitIncrement(40);
+        scrollbar.setAccessibleText("Rolagem da conversa");
+        getChildren().addAll(viewport, scrollbar);
+
+        timeline.needsLayoutProperty().addListener((observable, before, dirty) -> {
+            if (dirty && !layingOut) requestLayout();
         });
-        addEventFilter(ScrollEvent.SCROLL, event -> cancelRestore());
-        addEventFilter(KeyEvent.KEY_PRESSED, event -> cancelRestore());
-        addEventFilter(MouseEvent.MOUSE_PRESSED, this::onScrollbarInteraction);
-        addEventFilter(MouseEvent.MOUSE_DRAGGED, this::onScrollbarInteraction);
+        scrollbar.valueProperty().addListener((observable, before, after) -> {
+            if (!layingOut) scrollTo(after.doubleValue());
+        });
+        setOnScroll(event -> {
+            if (event.getDeltaY() == 0 || scrollbar.getMax() <= 0) return;
+            scrollTo(offset - event.getDeltaY());
+            event.consume();
+        });
+        setOnKeyPressed(event -> {
+            if (event.getTarget() != this) return;
+            KeyCode key = event.getCode();
+            switch (key) {
+                case UP -> scrollTo(offset - scrollbar.getUnitIncrement());
+                case DOWN -> scrollTo(offset + scrollbar.getUnitIncrement());
+                case PAGE_UP -> scrollTo(offset - scrollbar.getBlockIncrement());
+                case PAGE_DOWN -> scrollTo(offset + scrollbar.getBlockIncrement());
+                case HOME -> scrollTo(0);
+                case END -> goToEnd();
+                default -> { return; }
+            }
+            event.consume();
+        });
     }
 
     void preservePosition() {
-        if (pending == null) {
-            double offset = visibleOffset();
-            double bottom = offset + getViewportBounds().getHeight();
-            List<Anchor> anchors = new ArrayList<>();
-            for (Node row : timeline.getChildren()) {
-                if (!(row.getUserData() instanceof String id)) continue;
-                double top = rowTop(row);
-                if (top + row.getLayoutBounds().getHeight() <= offset) continue;
-                if (top >= bottom) break;
-                anchors.add(new Anchor(id, top - offset));
-            }
-            pending = new Position(offset, anchors, false);
-        }
-        scheduleRestore();
+        pinToEnd = false;
+        requestLayout();
     }
 
-    boolean isAtEnd() {
-        return scrollableHeight() - visibleOffset() <= 12;
-    }
+    boolean isAtEnd() { return scrollbar.getMax() - offset <= 12; }
 
     void goToEnd() {
-        pending = new Position(0, List.of(), true);
-        restorePosition();
-        scheduleRestore();
+        scrollTo(scrollbar.getMax());
+        pinToEnd = true;
+        requestLayout();
     }
 
-    void cancelRestore() {
-        pending = null;
-        remainingPulses = 0;
+    void scrollTo(double pixels) {
+        pinToEnd = false;
+        offset = Math.clamp(pixels, 0, scrollbar.getMax());
+        timeline.setLayoutY(-offset);
+        rememberVisibleRows();
+        if (scrollbar.getValue() != offset) scrollbar.setValue(offset);
     }
 
-    private void onScrollbarInteraction(MouseEvent event) {
-        if (!(event.getTarget() instanceof Node target)) return;
-        for (Node node = target; node != null && node != this; node = node.getParent()) {
-            if (node instanceof ScrollBar) {
-                cancelRestore();
-                return;
-            }
+    void reveal(Node row) { scrollTo(rowTop(row) - viewport.getHeight() * .3); }
+
+    @Override protected void layoutChildren() {
+        layingOut = true;
+        try {
+            double height = Math.max(0, getHeight());
+            double scrollbarWidth = Math.ceil(scrollbar.prefWidth(-1));
+            double width = Math.max(0, getWidth() - scrollbarWidth);
+            viewport.resizeRelocate(0, 0, width, height);
+            clip.setWidth(width);
+            clip.setHeight(height);
+            scrollbar.resizeRelocate(width, 0, scrollbarWidth, height);
+            if (width == 0 || height == 0) return;
+
+            resizeTimeline(width, height);
+            // A wrapped message can update its preferred height after its width is assigned.
+            resizeTimeline(width, height);
+            double maximum = Math.max(0, timeline.getHeight() - height);
+            offset = Math.clamp(pinToEnd ? maximum : anchoredOffset(), 0, maximum);
+            timeline.relocate(0, -offset);
+            scrollbar.setMax(maximum);
+            scrollbar.setVisible(maximum > 0);
+            scrollbar.setVisibleAmount(maximum * height / timeline.getHeight());
+            scrollbar.setBlockIncrement(height * .9);
+            scrollbar.setValue(offset);
+            rememberVisibleRows();
+        } finally {
+            layingOut = false;
         }
     }
 
-    private void scheduleRestore() {
-        // A size change measured during layout can request another layout on the next pulse.
-        remainingPulses = 2;
-        Platform.requestNextPulse();
+    private void resizeTimeline(double width, double height) {
+        timeline.resize(width, Math.max(height, Math.ceil(timeline.prefHeight(width))));
+        timeline.layout();
     }
 
-    private void restoreAfterPulse() {
-        if (pending == null) return;
-        restorePosition();
-        if (--remainingPulses <= 0) cancelRestore();
-        else Platform.requestNextPulse();
-    }
-
-    void restorePosition() {
-        if (pending == null) return;
-        if (pending.end()) {
-            setVvalue(getVmax());
-            return;
+    private double anchoredOffset() {
+        if (anchors.isEmpty()) return offset;
+        Map<String, Node> rows = new HashMap<>();
+        for (Node row : timeline.getChildren()) {
+            if (row.getUserData() instanceof String id) rows.put(id, row);
         }
-        double offset = pending.offset();
-        for (Anchor anchor : pending.anchors()) {
-            Node row = timeline.getChildren().stream()
-                    .filter(node -> anchor.id().equals(node.getUserData())).findFirst().orElse(null);
-            if (row == null) continue;
-            offset = rowTop(row) - anchor.offset();
-            break;
+        for (Anchor anchor : anchors) {
+            Node row = rows.get(anchor.id());
+            if (row != null) return rowTop(row) - anchor.offset();
         }
-        double height = scrollableHeight();
-        if (height > 0) {
-            double fraction = Math.clamp(offset / height, 0, 1);
-            setVvalue(getVmin() + fraction * (getVmax() - getVmin()));
-        }
+        return offset;
     }
 
-    private double visibleOffset() {
-        Node viewport = lookup(".viewport");
-        if (viewport != null && getScene() != null) {
-            Bounds visible = timeline.sceneToLocal(viewport.localToScene(viewport.getLayoutBounds()));
-            return Math.max(0, visible.getMinY() - timeline.getLayoutBounds().getMinY());
+    private void rememberVisibleRows() {
+        List<Anchor> visible = new ArrayList<>();
+        for (Node row : timeline.getChildren()) {
+            double top = rowTop(row);
+            if (top >= offset + viewport.getHeight()) break;
+            if (row.getUserData() instanceof String id && top + row.getLayoutBounds().getHeight() > offset)
+                visible.add(new Anchor(id, top - offset));
         }
-        return 0;
+        anchors = visible;
     }
 
-    private double scrollableHeight() {
-        return Math.max(0, timeline.getLayoutBounds().getHeight() - getViewportBounds().getHeight());
-    }
-
-    private static double rowTop(Node row) {
-        return row.getLayoutY() + row.getLayoutBounds().getMinY();
-    }
+    private static double rowTop(Node row) { return row.getLayoutY() + row.getLayoutBounds().getMinY(); }
 }

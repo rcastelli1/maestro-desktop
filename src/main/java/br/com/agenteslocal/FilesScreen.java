@@ -1,21 +1,29 @@
 package br.com.agenteslocal;
 
 import br.com.agenteslocal.files.FileEditorPane;
+import br.com.agenteslocal.files.EditorFonts;
+import br.com.agenteslocal.files.ExplorerDivider;
 import br.com.agenteslocal.files.CodeHighlighting;
 import br.com.agenteslocal.files.FileKindIcon;
 import br.com.agenteslocal.files.ProjectFileEditor;
 import br.com.agenteslocal.git.GitService;
 import br.com.agenteslocal.git.GitFolderSelection;
 import br.com.agenteslocal.git.DiffParser;
+import br.com.agenteslocal.model.WorkspaceData.ChatThread;
 import br.com.agenteslocal.model.WorkspaceData.Project;
 import br.com.agenteslocal.window.UiIcons;
 import javafx.collections.FXCollections;
+import javafx.beans.binding.Bindings;
+import javafx.beans.property.SimpleDoubleProperty;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
+import javafx.scene.control.MenuButton;
+import javafx.scene.control.RadioMenuItem;
+import javafx.scene.control.ToggleGroup;
 import javafx.scene.control.OverrunStyle;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.TextArea;
@@ -27,8 +35,10 @@ import javafx.scene.control.Tooltip;
 import javafx.scene.control.TitledPane;
 import javafx.scene.control.CheckBox;
 import javafx.scene.layout.BorderPane;
+import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.scene.paint.Color;
 import javafx.scene.shape.Circle;
@@ -52,6 +62,9 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /** Project file explorer and Git changes interface. */
 abstract class FilesScreen extends TerminalsScreen {
+    private static final double DEFAULT_EXPLORER_WIDTH = 382;
+    private static final double MIN_EXPLORER_WIDTH = 175;
+    private static final double MAX_EXPLORER_WIDTH = 620;
     private final ProjectFileEditor projectFileEditor = new ProjectFileEditor();
     private final Map<String, ProjectFileEditor.Document> fileDocuments = new HashMap<>();
     private String fileViewMode = "Código";
@@ -63,8 +76,16 @@ abstract class FilesScreen extends TerminalsScreen {
     private boolean fileBottomVisible = true;
     private VBox fileProblemView;
     private Button fileProblemsTabButton;
+    private BorderPane filesLayout;
+    private FileChatPane fileChatPane;
+    private boolean fileChatOpen;
+    private Button fileChatToggle;
+    private List<String> fileEditorFonts;
+    private Region fileDiffSurface;
 
     Node files() {
+        fileDiffSurface = null;
+        if (filesLayout != null) filesLayout.setRight(null);
         if (activeEditor != null) {
             if (data.fileAutoSave && activeEditor.document().dirty()) activeEditor.saveNow();
             activeEditor.cancelPendingSave();
@@ -85,6 +106,8 @@ abstract class FilesScreen extends TerminalsScreen {
             openFiles.clear();
             expandedFileFolders.clear();
             fileChangesScrollPosition = 0;
+            fileChatOpen = false;
+            fileChatPane = null;
         }
         Path folder = Path.of(project.folder).toAbsolutePath().normalize();
         Path gitRoot = GitFolderSelection.repository(project, gitService);
@@ -104,20 +127,102 @@ abstract class FilesScreen extends TerminalsScreen {
         if (!selectedFile.isBlank() && !openFiles.contains(selectedFile)) openFiles.add(selectedFile);
         if (!selectedFile.isBlank()) rememberFileFolders(selectedFile);
         BorderPane layout = new BorderPane();
+        filesLayout = layout;
         layout.getStyleClass().add("files-layout");
-        layout.setLeft(fileSidebar(project, folder, gitRoot, visibleChanges, byPath));
-        layout.setCenter(fileViewer(project, folder, byPath.get(selectedFile.replace('\\', '/'))));
+        Region explorer = fileSidebar(project, folder, gitRoot, visibleChanges, byPath);
+        var requestedWidth = new SimpleDoubleProperty(normalizedExplorerWidth(data.fileExplorerWidth));
+        var availableWidth = Bindings.createDoubleBinding(() -> {
+            double width = layout.getWidth();
+            double dockWidth = layout.getRight() == null ? 0 : fileChatWidth(width);
+            return width <= 0 ? MAX_EXPLORER_WIDTH
+                    : Math.max(MIN_EXPLORER_WIDTH, Math.min(MAX_EXPLORER_WIDTH, width - dockWidth - 318));
+        }, layout.widthProperty(), layout.rightProperty());
+        explorer.prefWidthProperty().bind(Bindings.min(requestedWidth, availableWidth));
+        explorer.minWidthProperty().bind(explorer.prefWidthProperty());
+        explorer.maxWidthProperty().bind(explorer.prefWidthProperty());
+        ExplorerDivider splitter = new ExplorerDivider(explorer::getWidth,
+                width -> requestedWidth.set(Math.min(normalizedExplorerWidth(width), availableWidth.get())),
+                () -> {
+                    data.fileExplorerWidth = requestedWidth.get();
+                    save();
+                }, DEFAULT_EXPLORER_WIDTH);
+        HBox sidebar = new HBox(explorer, splitter);
+        sidebar.setFillHeight(true);
+        layout.setLeft(sidebar);
+        Region viewer = (Region) fileViewer(project, folder, byPath.get(selectedFile.replace('\\', '/')));
+        viewer.setMinSize(0, 0);
+        clipFileRegion(viewer);
+        layout.setCenter(viewer);
+        if (fileChatOpen) openFileChat(project);
         return layout;
     }
 
-    Node fileSidebar(Project project, Path folder, Path gitRoot, List<GitService.Change> changes,
+    private static double normalizedExplorerWidth(double width) {
+        if (!Double.isFinite(width)) return DEFAULT_EXPLORER_WIDTH;
+        return Math.clamp(width, MIN_EXPLORER_WIDTH, MAX_EXPLORER_WIDTH);
+    }
+
+    private static double fileChatWidth(double windowWidth) {
+        return Math.clamp(windowWidth * .34, 245, 356);
+    }
+
+    private static void clipFileRegion(Region region) {
+        Rectangle clip = new Rectangle();
+        clip.widthProperty().bind(region.widthProperty());
+        clip.heightProperty().bind(region.heightProperty());
+        region.setClip(clip);
+    }
+
+    private void openFileChat(Project project) {
+        if (fileChatPane == null) {
+            fileChatPane = new FileChatPane(this, project, this::closeFileChat);
+            clipFileRegion(fileChatPane);
+        }
+        fileChatOpen = true;
+        fileChatPane.prefWidthProperty().bind(Bindings.createDoubleBinding(
+                () -> fileChatWidth(filesLayout.getWidth()), filesLayout.widthProperty()));
+        filesLayout.setRight(fileChatPane);
+        updateFileChatToggle();
+        fileChatPane.resume();
+    }
+
+    private void closeFileChat() {
+        fileChatOpen = false;
+        filesLayout.setRight(null);
+        fileChatPane.prefWidthProperty().unbind();
+        updateFileChatToggle();
+        stopChatAnimations();
+    }
+
+    private void updateFileChatToggle() {
+        fileChatToggle.setTooltip(new Tooltip(fileChatOpen ? "Fechar chat lateral" : "Abrir chat lateral"));
+        fileChatToggle.getStyleClass().remove("selected");
+        if (fileChatOpen) fileChatToggle.getStyleClass().add("selected");
+    }
+
+    @Override void refreshFileChat() {
+        if (fileChatOpen && fileChatPane != null && fileChatPane.getScene() != null) fileChatPane.refresh();
+    }
+
+    @Override boolean refreshFileChatComposer(Project project, ChatThread chat) {
+        if (!"files".equals(screen) || !fileChatOpen || fileChatPane == null || !fileChatPane.isShowing(project, chat))
+            return false;
+        fileChatPane.refreshDraft();
+        fileChatPane.focusComposer();
+        return true;
+    }
+
+    @Override void jumpToMessage(String messageId) {
+        if ("files".equals(screen) && fileChatOpen && fileChatPane != null) fileChatPane.jumpToMessage(messageId);
+        else super.jumpToMessage(messageId);
+    }
+
+    VBox fileSidebar(Project project, Path folder, Path gitRoot, List<GitService.Change> changes,
                              Map<String, GitService.Change> byPath) {
         boolean isGit = gitRoot != null;
         VBox sidebar = new VBox(7);
         sidebar.getStyleClass().add("files-sidebar");
-        sidebar.setPrefWidth(382);
-        sidebar.setMinWidth(330);
-        sidebar.setMaxWidth(430);
+        clipFileRegion(sidebar);
         Label title = label("Arquivos", "files-title");
         title.setWrapText(false);
         Label branch = label(isGit ? gitService.branch(gitRoot) : "Sem Git", "files-branch");
@@ -125,9 +230,9 @@ abstract class FilesScreen extends TerminalsScreen {
         branch.setTextOverrun(OverrunStyle.CENTER_ELLIPSIS);
         branch.setMaxWidth(255);
         branch.setTooltip(new Tooltip(branch.getText()));
-        Button chooseGit = button("Pasta Git", "files-icon-action", () -> chooseFileGitFolder(project, folder, "files"));
-        chooseGit.setTooltip(new Tooltip(isGit ? "Repositório: " + gitRoot : "Escolher um repositório dentro do projeto"));
-        HBox top = row(7, title, grow(), chooseGit, button("Atualizar", "files-icon-action", this::refreshFileView));
+        Button chooseGit = fileIconButton("git-branch", "Pasta Git", () -> chooseFileGitFolder(project, folder, "files"));
+        chooseGit.setTooltip(new Tooltip(isGit ? "Pasta Git: " + gitRoot : "Escolher um repositório dentro do projeto"));
+        HBox top = row(7, title, grow(), chooseGit, fileIconButton("refresh-cw", "Atualizar arquivos", this::refreshFileView));
         top.getStyleClass().add("files-top");
         HBox branchBar = row(8, UiIcons.icon("git-branch", 16), branch);
         branchBar.getStyleClass().add("files-branch-bar");
@@ -467,7 +572,10 @@ abstract class FilesScreen extends TerminalsScreen {
         Label pathLabel = label(selectedFile.replace("/", "  ›  "), "files-breadcrumb");
         pathLabel.setTextOverrun(OverrunStyle.CENTER_ELLIPSIS);
         pathLabel.setMaxWidth(490);
-        HBox breadcrumb = row(5, pathLabel, grow());
+        pathLabel.setMinWidth(0);
+        pathLabel.setWrapText(false);
+        HBox.setHgrow(pathLabel, Priority.ALWAYS);
+        HBox breadcrumb = row(5, pathLabel);
         breadcrumb.getStyleClass().add("files-breadcrumb-row");
         Button diffButton = button("Ver alterações", "outline-button files-action", () -> {
             fileViewMode = "Diff";
@@ -503,6 +611,12 @@ abstract class FilesScreen extends TerminalsScreen {
                     updateFileTabs();
                 }
             });
+            var compact = viewer.widthProperty().lessThan(455);
+            autoSave.textProperty().bind(Bindings.when(compact).then("").otherwise("Salvar automaticamente"));
+            autoSave.setAccessibleText("Salvar automaticamente");
+            saveButton.textProperty().bind(Bindings.when(compact).then("").otherwise("Salvar"));
+            saveButton.setAccessibleText("Salvar arquivo");
+            saveButton.setTooltip(new Tooltip("Salvar arquivo (Ctrl+S)"));
             breadcrumb.getChildren().addAll(autoSave, saveButton);
             Runnable update = () -> {
                         saveButton.setDisable(!document.dirty());
@@ -512,6 +626,7 @@ abstract class FilesScreen extends TerminalsScreen {
                     };
             FileEditorPane editor = new FileEditorPane(document, () -> data.fileAutoSave,
                     message -> alert("Salvar arquivo", message), update, update);
+            editor.setCodeFont(data.fileEditorFont);
             activeEditor = editor;
             viewer.setCenter(editor);
             viewer.setBottom(fileBottomPanel(project, document, editor));
@@ -667,7 +782,51 @@ abstract class FilesScreen extends TerminalsScreen {
         scroll.setFitToHeight(true);
         scroll.setMinHeight(40);
         scroll.setMaxHeight(42);
-        return scroll;
+        scroll.setMinWidth(0);
+        HBox.setHgrow(scroll, Priority.ALWAYS);
+        fileChatToggle = fileIconButton("message-circle", "Chat lateral", () -> {
+            if (fileChatOpen) closeFileChat();
+            else openFileChat(project());
+        });
+        fileChatToggle.getStyleClass().add("files-chat-toggle");
+        updateFileChatToggle();
+        HBox header = row(8, scroll, fileFontMenu(), fileChatToggle);
+        header.getStyleClass().add("files-workspace-tabs");
+        return header;
+    }
+
+    private MenuButton fileFontMenu() {
+        if (fileEditorFonts == null) fileEditorFonts = EditorFonts.available();
+        MenuButton menu = new MenuButton("Fonte");
+        menu.getStyleClass().add("files-font-menu");
+        menu.setAccessibleText("Fonte do código");
+        menu.setTooltip(new Tooltip("Alterar fonte do editor e das diferenças Git"));
+        ToggleGroup fonts = new ToggleGroup();
+        addFontChoice(menu, fonts, "Padrão", "");
+        for (String family : fileEditorFonts) addFontChoice(menu, fonts, family, family);
+        if (fonts.getSelectedToggle() == null) fonts.selectToggle((RadioMenuItem) menu.getItems().getFirst());
+        return menu;
+    }
+
+    private void addFontChoice(MenuButton menu, ToggleGroup fonts, String label, String family) {
+        RadioMenuItem option = new RadioMenuItem(label);
+        option.setToggleGroup(fonts);
+        option.setSelected(family.equals(data.fileEditorFont));
+        option.setOnAction(event -> {
+            data.fileEditorFont = family;
+            if (activeEditor != null) activeEditor.setCodeFont(family);
+            if (fileDiffSurface != null) fileDiffSurface.setStyle(EditorFonts.style(family));
+            save();
+        });
+        menu.getItems().add(option);
+    }
+
+    Button fileIconButton(String icon, String title, Runnable action) {
+        Button button = button("", "files-icon-action", action);
+        button.setGraphic(UiIcons.icon(icon, 16));
+        button.setAccessibleText(title);
+        button.setTooltip(new Tooltip(title));
+        return button;
     }
 
     void updateFileTabs() {
@@ -719,14 +878,14 @@ abstract class FilesScreen extends TerminalsScreen {
             } catch (IOException e) { content = "Não foi possível ler este arquivo: " + e.getMessage(); }
             diff = diffParser.source(content);
         }
-        HBox toolbar = new HBox(7);
+        FlowPane toolbar = new FlowPane(7, 5);
         toolbar.getStyleClass().add("files-toolbar");
         Label pathLabel = label(selectedFile.isBlank() ? "Arquivos do projeto" : selectedFile, "files-path");
         pathLabel.setWrapText(false);
         pathLabel.setTextOverrun(OverrunStyle.CENTER_ELLIPSIS);
-        pathLabel.setMaxWidth(350);
+        pathLabel.maxWidthProperty().bind(Bindings.min(350, viewer.widthProperty().subtract(24)));
         pathLabel.setTooltip(new Tooltip(selectedFile));
-        toolbar.getChildren().addAll(pathLabel, grow());
+        toolbar.getChildren().add(pathLabel);
         toolbar.getChildren().add(button("Código", "files-mode-button", () -> {
             fileViewMode = "Código";
             show("files");
@@ -775,7 +934,9 @@ abstract class FilesScreen extends TerminalsScreen {
         }
         top.getChildren().add(toolbar);
         viewer.setTop(top);
-        viewer.setCenter(fileDiffList(diff));
+        fileDiffSurface = fileDiffList(diff);
+        fileDiffSurface.setStyle(EditorFonts.style(data.fileEditorFont));
+        viewer.setCenter(fileDiffSurface);
         String extension = selectedFile.contains(".") ? selectedFile.substring(selectedFile.lastIndexOf('.') + 1).toUpperCase(Locale.ROOT) : "Texto";
         Label status = label(extension + "    UTF-8    " + diff.hunks() + " trecho(s) alterado(s)"
                 + (diff.truncated() ? "    Prévia limitada a 1.000 linhas" : ""), "files-status");
@@ -784,7 +945,7 @@ abstract class FilesScreen extends TerminalsScreen {
         return viewer;
     }
 
-    Node fileDiffList(DiffParser.Result diff) {
+    ListView<?> fileDiffList(DiffParser.Result diff) {
         if (fileDiffMode.equals("Lado a lado")) {
             ListView<DiffParser.SideLine> list = new ListView<>(FXCollections.observableArrayList(diffParser.sideBySide(diff.lines())));
             list.getStyleClass().add("files-diff-list");
